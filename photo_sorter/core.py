@@ -69,6 +69,33 @@ def synced_source_for_path(path) -> str:
     return ""
 
 
+# Windows cloud placeholder attributes (Files On-Demand). Opening
+# such a file downloads it from the cloud - NEVER open one during a
+# local scan. Detected from stat metadata only, without opening.
+_PLACEHOLDER_ATTRS = (
+    0x00400000   # FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+    | 0x00040000  # FILE_ATTRIBUTE_RECALL_ON_OPEN
+    | 0x00001000  # FILE_ATTRIBUTE_OFFLINE
+)
+
+
+def is_cloud_placeholder(path, st=None) -> bool:
+    """True for OneDrive/Drive/etc Files On-Demand placeholders.
+
+    Uses Windows file attributes from stat (no file open). A file
+    inside a synced folder without placeholder attributes is a real
+    local copy, but local PC scans still exclude synced folders
+    entirely (see computer.py) - cloud sources are scanned only
+    via their API with separate per-source approval.
+    """
+    try:
+        st = st or os.stat(path)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0) or 0
+    return bool(attrs & _PLACEHOLDER_ATTRS)
+
+
 # Path segments that mark software/project images (SDK icons, skills,
 # website/app assets, dev screenshots). These flood a personal
 # gallery, so they are a separate category, hidden by default and
@@ -249,6 +276,11 @@ def _scan_one(p: Path, st, source, existing_norm, stats,
     Only new/changed files are hashed, measured and rule-tagged.
     Returns Photo or None on read error.
     """
+    if is_cloud_placeholder(p, st):
+        # Opening it would download it from the cloud. Metadata only.
+        stats["placeholder_skipped"] = \
+            stats.get("placeholder_skipped", 0) + 1
+        return None
     stats["seen_paths"].append(str(p))
     # A synced folder (OneDrive/Drive/...) is an online backup copy:
     # store the cloud source, not plain pc/folder.
@@ -305,8 +337,16 @@ def scan_folder(root: Path, source="folder", include_videos=False,
                   "node_modules", ".git", "__pycache__", ".cache",
                   "$recycle.bin", "system volume information"}
     candidates = []  # (path, stat) from scandir: metadata only
+    stats_holder = {}
 
     def walk(folder: Path):
+        # Synced cloud folders are NEVER scanned locally: opening
+        # their files downloads them. They are scanned only via
+        # the cloud API with separate per-source approval.
+        if synced_source_for_path(folder):
+            stats_holder["synced_skipped"] = \
+                stats_holder.get("synced_skipped", 0) + 1
+            return
         try:
             entries = list(os.scandir(folder))
         except OSError:
@@ -314,7 +354,10 @@ def scan_folder(root: Path, source="folder", include_videos=False,
         for entry in entries:
             try:
                 if entry.is_dir(follow_symlinks=False):
-                    if entry.name.lower() not in skip_names:
+                    if synced_source_for_path(entry.path):
+                        stats_holder["synced_skipped"] = \
+                            stats_holder.get("synced_skipped", 0) + 1
+                    elif entry.name.lower() not in skip_names:
                         walk(Path(entry.path))
                 elif Path(entry.name).suffix.lower() in exts:
                     candidates.append((Path(entry.path),
@@ -351,8 +394,9 @@ def scan_folder(root: Path, source="folder", include_videos=False,
         for old in existing.values():
             if _norm_path(old.path) in seen or old.missing:
                 continue
-            if old.source not in (source, "folder", "pc") \
-                    and old.effective_source() not in SYNCED_SOURCE_IDS:
+            if old.effective_source() in SYNCED_SOURCE_IDS:
+                continue  # synced folders excluded locally: not missing
+            if old.source not in (source, "folder", "pc"):
                 continue
             if not _path_is_under(old.path, root):
                 continue
@@ -365,6 +409,7 @@ def scan_folder(root: Path, source="folder", include_videos=False,
                 continue
             missing.append(old.path)
     _finish_stats(stats, existing, missing)
+    stats.update(stats_holder)
     if stats_out is not None:
         stats_out.update(stats)
     return photos

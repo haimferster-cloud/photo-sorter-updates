@@ -375,8 +375,13 @@ class Gallery:
         return bool(row)
 
     def thumb_bytes(self, path, width=480):
-        """Cached JPEG thumbnail (Pillow). Falls back to original file."""
+        """Cached JPEG thumbnail (Pillow). Falls back to original file.
+        Never opens a cloud placeholder / synced-folder file: that
+        would download it from the cloud just to show a thumbnail."""
+        from .core import is_cloud_placeholder, synced_source_for_path
         p = Path(path)
+        if synced_source_for_path(p) or is_cloud_placeholder(p):
+            return None, None
         if not self._indexed(path) or not p.exists():
             return None, None
         key = hashlib.sha1(
@@ -402,7 +407,10 @@ class Gallery:
 
     def image_bytes(self, path, width=1920):
         """Large preview: resized copy when huge, else the original."""
+        from .core import is_cloud_placeholder, synced_source_for_path
         p = Path(path)
+        if synced_source_for_path(p) or is_cloud_placeholder(p):
+            return None, None
         if not self._indexed(path) or not p.exists():
             return None, None
         mime = mimetypes.guess_type(str(p))[0] or ""
@@ -557,16 +565,33 @@ class Gallery:
                 drives=options.get("drives") or None,
                 include=options.get("include") or None,
                 exclude=options.get("exclude") or None)
+            pc_stats = {}
             for path, st in computer.iter_pc_entries(
                     roots, excluded, include_norm,
-                    include_videos=bool(options.get("videos"))):
-                from .core import synced_source_for_path
-                add(path, synced_source_for_path(path) or "pc",
-                    st.st_size, st.st_mtime)
+                    include_videos=bool(options.get("videos")),
+                    stats=pc_stats):
+                # Synced folders are excluded inside iter_pc_entries:
+                # they are NEVER scanned via the PC (that downloads
+                # every photo). Cloud API only, separately approved.
+                add(path, "pc", st.st_size, st.st_mtime)
                 if len(items) % 1000 == 0:
                     job.set_progress(done=len(items), found=len(items),
                                      current=str(path))
             job.say(f"מחשב: אותרו {len(items):,} תמונות (בלי לפתוח אף אחת)")
+            for skipped in pc_stats.get("synced_folders_skipped", []):
+                job.say(f"⚠️ תיקייה מסונכרנת הוחרגה מסריקת המחשב "
+                        f"(לא נפתחה, לא הורדה): {skipped} — "
+                        "תיסרק רק דרך הענן באישור נפרד")
+                unavailable.append({
+                    "source": "synced-folder",
+                    "label": f"☁️ תיקייה מסונכרנת: {skipped}",
+                    "reason": "הוחרגה מסריקת המחשב כדי לא להוריד "
+                              "תמונות מהענן. אשר את מקור הענן "
+                              "בנפרד כדי לסרוק דרך ה-API."})
+            if pc_stats.get("placeholder_skipped"):
+                job.say(f"⚠️ דולגו {pc_stats['placeholder_skipped']:,} "
+                        "קבצי cloud placeholder (Files On-Demand) "
+                        "בלי לפתוח אותם")
         if scope in ("all", "scan_folder", "folder", "takeout"):
             folder = Path(options.get("folder") or
                           options.get("source") or "").expanduser()
@@ -577,7 +602,28 @@ class Gallery:
                 src = "google-photos-takeout" if scope == "takeout" \
                     else "folder"
                 base = len(items)
+                from .core import synced_source_for_path as _sync_src
+                if _sync_src(folder):
+                    unavailable.append({
+                        "source": "synced-folder",
+                        "label": f"☁️ תיקייה מסונכרנת: {folder}",
+                        "reason": "לא נסרקת מקומית כדי לא להוריד "
+                                  "מהענן. אשר מקור ענן בנפרד."})
+                    job.say(f"⚠️ {folder} היא תיקייה מסונכרנת — "
+                            "לא נסרקת דרך המחשב")
                 for root, _dirs, files in os.walk(folder):
+                    for d in list(_dirs):
+                        if _sync_src(Path(root) / d):
+                            unavailable.append({
+                                "source": "synced-folder",
+                                "label": f"☁️ תיקייה מסונכרנת: {Path(root) / d}",
+                                "reason": "הוחרגה מסריקת המחשב כדי לא "
+                                          "להוריד מהענן. אשר מקור ענן "
+                                          "בנפרד כדי לסרוק דרך ה-API."})
+                    _dirs[:] = [d for d in _dirs
+                                if not _sync_src(Path(root) / d)]
+                    if _sync_src(root):
+                        continue
                     for name in files:
                         if Path(name).suffix.lower() in exts:
                             fp = Path(root) / name
@@ -652,7 +698,13 @@ class Gallery:
         sources = []
         for src, s in sorted(summary["by_source"].items(),
                              key=lambda kv: -kv[1]["count"]):
+            is_cloud = src in ("google-drive", "onedrive")
             sources.append({"id": src, "label": source_label(src),
+                            "cloud": is_cloud,
+                            "warning": ("⚠️ מקור ענן: אישור נפרד. "
+                                        "הסריקה העמוקה תוריד רק "
+                                        "חדשות/שונות דרך ה-API למחשב."
+                                        if is_cloud else ""),
                             **s})
         plan = {"created": now, "scope": scope, "items": items,
                 "summary": summary, "sources": sources,
@@ -668,7 +720,7 @@ class Gallery:
                 f"{summary['unchanged']:,} ללא שינוי. "
                 "עכשיו אשר מקורות לסריקה עמוקה.")
 
-    def approve_plan(self, sources, options=None):
+    def approve_plan(self, sources, options=None, cloud_confirm=None):
         """Stage 2: user approves sources -> enqueue deep chunks.
         Only new/changed enter the queue; unchanged keep memory."""
         queue = self._queue()
@@ -680,6 +732,16 @@ class Gallery:
         wanted = set(sources or [])
         if not wanted:
             return {"error": "בחר לפחות מקור אחד לאישור"}
+        # Separate permission per cloud source: approving the PC
+        # never approves downloading from OneDrive/Drive.
+        cloud_wanted = wanted & {"google-drive", "onedrive"}
+        if cloud_wanted and not cloud_wanted.issubset(
+                set(cloud_confirm or [])):
+            return {"error": "מקור ענן דורש אישור נפרד: סמן במפורש "
+                             "את " + ", ".join(sorted(cloud_wanted)) +
+                             " כדי לאשר הורדת חדשות/שונות דרך ה-API"}
+        options = {**options,
+                   "cloud_approved": sorted(cloud_wanted)}
         index = self._index()
         existing = index.existing_map()
         existing_norm = {os.path.normcase(os.path.abspath(k)): v
@@ -735,7 +797,12 @@ class Gallery:
     def _ensure_local(self, item, job):
         """Phone/cloud item -> local mirror file (pull/download only
         this approved item, only when missing/changed)."""
+        from .core import is_cloud_placeholder, synced_source_for_path
         path = Path(item["path"])
+        if synced_source_for_path(path) or is_cloud_placeholder(path):
+            job.say(f"⚠️ דולג (תיקייה מסונכרנת/placeholder, לא נפתח "
+                    f"ולא הורד): {path}")
+            return False
         if path.exists() and path.stat().st_size > 0 and \
                 (not item["size"] or
                  path.stat().st_size == item["size"]):
@@ -753,6 +820,10 @@ class Gallery:
                 if ok and item["mtime"]:
                     os.utime(path, (item["mtime"], item["mtime"]))
                 return ok
+            if source in ("google-drive", "onedrive") and source not in \
+                    (item.get("options", {}).get("cloud_approved") or []):
+                job.say(f"⚠️ דולג: {source} לא אושר בנפרד להורדה")
+                return False
             if source == "google-drive" and item.get("cloud_id"):
                 from . import cloud
                 cloud.drive_download(item["cloud_id"], path)
@@ -1361,7 +1432,8 @@ def make_handler(gallery: Gallery):
                         return self._send(400, {
                             "error": "חסר אישור מקורות מפורש"})
                     result = gallery.approve_plan(
-                        body.get("sources", []), body.get("options", {}))
+                        body.get("sources", []), body.get("options", {}),
+                        cloud_confirm=body.get("cloud_confirm", []))
                     return self._send(400 if result.get("error")
                                       and not result.get("job") else 200,
                                       result)

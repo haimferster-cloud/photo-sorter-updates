@@ -491,3 +491,4 @@ input[type="checkbox"]{width:19px;height:19px;accent-color:var(--accent1);flex:n
 .face-thumb{width:72px;height:72px;object-fit:cover;border-radius:14px}
 .face-info{flex:1;min-width:140px}
 .face-cluster input{flex:1;min-width:120px;padding:10px;border-radius:10px}
+.cloud-warning{color:#ffb020;font-weight:700}

@@ -682,10 +682,12 @@ async function showApproval() {
       const label = document.createElement("label");
       label.className = "check-line approve-source";
       label.innerHTML =
-        `<input type="checkbox" checked value="${esc(src.id)}"> ` +
+        `<input type="checkbox" ${src.cloud ? "" : "checked"} ` +
+        `value="${esc(src.id)}" data-cloud="${src.cloud ? 1 : 0}"> ` +
         `<b>${esc(src.label)}</b> — ${fmtNum(src.count)} תמונות · ` +
         `${fmtNum(src.new)} חדשות · ${fmtNum(src.changed)} שונו · ` +
-        `${fmtNum(src.unchanged)} ללא שינוי · ${fmtBytes(src.bytes)}`;
+        `${fmtNum(src.unchanged)} ללא שינוי · ${fmtBytes(src.bytes)}` +
+        (src.warning ? `<br><span class="cloud-warning">${esc(src.warning)}</span>` : "");
       wrap.appendChild(label);
     }
     for (const u of plan.unavailable || []) {
@@ -702,12 +704,16 @@ async function showApproval() {
   } catch (e) { toast(e.message, "error"); }
 }
 $("#approve-ok").onclick = async () => {
-  const sources = $$("#approve-sources input:checked")
+  const checked = $$("#approve-sources input:checked");
+  const sources = checked.map((el) => el.value);
+  const cloudConfirm = checked
+    .filter((el) => el.dataset.cloud === "1")
     .map((el) => el.value);
   if (!sources.length) return toast("בחר לפחות מקור אחד", "error");
   try {
     const r = await api("/api/approve", {method: "POST",
-      body: JSON.stringify({sources, confirm: true, options: {
+      body: JSON.stringify({sources, cloud_confirm: cloudConfirm,
+        confirm: true, options: {
         clip: $("#opt-clip").checked,
         faces: $("#opt-faces").checked,
         allow_download: $("#opt-download").checked,

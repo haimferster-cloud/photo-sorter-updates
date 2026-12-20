@@ -28,8 +28,8 @@ import string
 from pathlib import Path
 
 from .core import (IMAGE_EXTS, SYNCED_SOURCE_IDS, VIDEO_EXTS, Photo,
-                   image_info, new_scan_stats, rule_tags, sha256_file,
-                   synced_source_for_path)
+                   image_info, is_cloud_placeholder, new_scan_stats,
+                   rule_tags, sha256_file, synced_source_for_path)
 
 DEFAULT_HOME = Path.home() / ".photo_sorter"
 CONFIG_PATH = DEFAULT_HOME / "pc_scan.json"
@@ -195,7 +195,11 @@ def pc_roots(user_only=False, drives=None, include=None, exclude=None):
     include = [Path(p).expanduser() for p in (include or [])]
     roots = []
     if user_only:
-        roots += [Path(f["path"]) for f in user_folders() if f["exists"]]
+        # Synced folders (incl. OneDrive-redirected Pictures) are
+        # excluded from local scanning; cloud API only.
+        roots += [Path(f["path"]) for f in user_folders()
+                  if f["exists"]
+                  and not synced_source_for_path(f["path"])]
     elif os.name == "nt":
         found = windows_drives()
         if drives:
@@ -239,6 +243,14 @@ def _dir_excluded(dirpath: Path, root: Path, excluded_norm, include_norm,
         return True                      # app data/trash: never, no override
     if _is_under(n, excluded_norm):
         return True                      # user exclusion wins
+    if synced_source_for_path(dirpath):
+        # CRITICAL: synced cloud folders (OneDrive/Google Drive/
+        # Dropbox/iCloud/Samsung) are NEVER scanned via the PC.
+        # Opening their files downloads every photo from the cloud.
+        # They are scanned only via cloud API, separately approved.
+        # No include override: even an explicit include is refused
+        # here; use the cloud source instead.
+        return True
     if n in include_norm:
         return False                     # the explicitly included folder itself;
         # system/cache names UNDER an included drive/folder stay excluded
@@ -276,15 +288,33 @@ def iter_pc_entries(roots, excluded_norm=(), include_norm=(),
                     if _dir_excluded(sub, root, excluded_norm,
                                      include_norm, own_norm):
                         if stats is not None:
-                            stats["skipped_dirs"] = stats.get("skipped_dirs", 0) + 1
+                            key = ("skipped_synced_dirs"
+                                   if synced_source_for_path(sub)
+                                   else "skipped_dirs")
+                            stats[key] = stats.get(key, 0) + 1
+                            if key == "skipped_synced_dirs":
+                                stats.setdefault(
+                                    "synced_folders_skipped", [])
+                                if str(sub) not in stats[
+                                        "synced_folders_skipped"]:
+                                    stats["synced_folders_skipped"].append(
+                                        str(sub))
                         continue
                     yield from walk(sub, root)
                 elif Path(entry.name).suffix.lower() in exts:
                     key = _norm(sub)
                     if key in seen_files:
                         continue
+                    st = entry.stat(follow_symlinks=False)
+                    if is_cloud_placeholder(sub, st):
+                        # Files On-Demand placeholder: opening it
+                        # would download it. Never open, never yield.
+                        if stats is not None:
+                            stats["placeholder_skipped"] = stats.get(
+                                "placeholder_skipped", 0) + 1
+                        continue
                     seen_files.add(key)
-                    yield sub, entry.stat(follow_symlinks=False)
+                    yield sub, st
             except OSError:
                 if stats is not None:
                     stats["errors"] = stats.get("errors", 0) + 1
@@ -292,6 +322,14 @@ def iter_pc_entries(roots, excluded_norm=(), include_norm=(),
 
     for root in roots:
         root = Path(root)
+        if synced_source_for_path(root):
+            if stats is not None:
+                stats["skipped_synced_dirs"] = stats.get(
+                    "skipped_synced_dirs", 0) + 1
+                stats.setdefault("synced_folders_skipped", [])
+                if str(root) not in stats["synced_folders_skipped"]:
+                    stats["synced_folders_skipped"].append(str(root))
+            continue
         if not root.exists():
             if stats is not None:
                 stats.setdefault("missing_roots", []).append(str(root))
@@ -357,7 +395,7 @@ def scan_pc(existing=None, user_only=False, drives=None, include=None,
             if old.source in ("folder", "pc", "") \
                     or old.source in SYNCED_SOURCE_IDS:
                 # synced folder = online backup copy, label its cloud
-                old.source = synced_source_for_path(p) or "pc"
+                old.source = "pc"
             old.missing = False
             old.last_seen = _time.time()
             photos.append(old)
@@ -365,7 +403,7 @@ def scan_pc(existing=None, user_only=False, drives=None, include=None,
             stats["reused"] += 1
         else:
             photo = Photo(path=str(p), size=st.st_size, mtime=st.st_mtime,
-                          source=synced_source_for_path(p) or "pc",
+                          source="pc",
                           last_seen=_time.time(),
                           people=list(old.people) if old else [])
             try:
@@ -397,9 +435,9 @@ def scan_pc(existing=None, user_only=False, drives=None, include=None,
     own_norm = [_norm(p) for p in app_own_paths()]
     missing = []
     for old in existing.values():
-        if old.missing or (old.source not in ("pc", "folder", "")
-                           and old.effective_source()
-                           not in SYNCED_SOURCE_IDS):
+        if old.missing or old.effective_source() in SYNCED_SOURCE_IDS:
+            continue  # excluded locally by design, not missing
+        if old.source not in ("pc", "folder", ""):
             continue
         n = _norm(old.path)
         if n in seen:

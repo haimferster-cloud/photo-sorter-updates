@@ -342,3 +342,8 @@ python -m photo_sorter version
   Haar fallback. הורדת מודל רק עם אישור מפורש, מטמון ב-
   `~/.photo_sorter/models`. שם לאשכול פעם אחת; auto-name רק מעל
   סף מחמיר לפי מנוע (Haar לעולם לא). embeddings מקומיים בלבד.
+
+- **תיקיות מסונכרנות (1.6.1, קריטי):** OneDrive/Drive/Dropbox/
+  iCloud/Samsung מוחרגות מסריקת מחשב מקומית תמיד, בלי override.
+  placeholder (`is_cloud_placeholder`) לא נפתח לעולם. ענן רק
+  דרך API + אישור נפרד לכל מקור (`cloud_confirm`).

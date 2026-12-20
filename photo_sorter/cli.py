@@ -247,6 +247,9 @@ def main(argv=None):
     p.add_argument("--source", nargs="*", default=[],
                    help="מקורות לאישור, למשל pc onedrive")
     p.add_argument("--yes", action="store_true", help="אישור מפורש")
+    p.add_argument("--cloud", nargs="*", default=[],
+                   help="אישור נפרד למקור ענן (google-drive/onedrive): "
+                        "הסריקה העמוקה תוריד חדשות/שונות דרך ה-API")
     _add_model_args(p)
     p.add_argument("--faces", action="store_true", default=True)
     p.add_argument("--no-faces", dest="faces", action="store_false")
@@ -791,7 +794,8 @@ def main(argv=None):
             return 1
         sources = [s["id"] for s in state["plan"]["sources"]] \
             if args.all else args.source
-        result = gallery.approve_plan(sources, model_opts)
+        result = gallery.approve_plan(sources, model_opts,
+                                      cloud_confirm=args.cloud)
         if result.get("error") and not result.get("job"):
             print(result["error"])
             return 1
