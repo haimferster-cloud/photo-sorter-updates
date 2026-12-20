@@ -299,10 +299,18 @@ class EngineDone:
             abs((row[1] or 0) - (mtime or 0)) < 0.01
 
     def mark(self, path, engine, size, mtime):
-        self.db.execute(
+        self.mark_many([(path, engine, size, mtime)])
+
+    def mark_many(self, marks):
+        """One transaction for a whole batch (2.4.0). The old
+        commit-per-engine-per-photo was a major slowdown."""
+        if not marks:
+            return
+        now = time.time()
+        self.db.executemany(
             "INSERT OR REPLACE INTO engine_done VALUES(?,?,?,?,?)",
-            (str(path), engine, int(size or 0), float(mtime or 0),
-             time.time()))
+            [(str(p), e, int(sz or 0), float(mt or 0), now)
+             for p, e, sz, mt in marks])
         self.db.commit()
 
 
@@ -322,6 +330,28 @@ class EngineTagger:
         self.log = log
         self._yolo = self._pose = self._ocr = self._nsfw = None
         self._failed = set()
+        self._device = None
+
+    def device(self):
+        """'cuda:0' when a real GPU + torch CUDA exist, else 'cpu'.
+        Cached; importing torch only happens on first inference."""
+        if self._device is None:
+            self._device = "cpu"
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    self._device = "cuda:0"
+                    try:
+                        torch.backends.cudnn.benchmark = True
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        return self._device
+
+    def device_label(self):
+        return "GPU (CUDA)" if self.device().startswith("cuda") \
+            else "CPU"
 
     # -- lazy loaders -------------------------------------------------
     def _load_yolo(self, pose=False):
@@ -340,11 +370,24 @@ class EngineTagger:
         return model
 
     # -- per-engine inference ----------------------------------------
+    def _predict(self, model, paths):
+        """Batched inference (2.4.0): one call for many photos,
+        GPU half-precision when CUDA exists, fixed imgsz so a
+        50MP photo costs like a normal one."""
+        kwargs = dict(verbose=False, conf=0.35, imgsz=640,
+                      device=self.device())
+        if self.device().startswith("cuda"):
+            kwargs["half"] = True
+        return model.predict(list(paths), **kwargs)
+
     def _yolo_tags(self, photo, want):
         model = self._load_yolo(pose=False)
+        return self._yolo_result_tags(
+            list(self._predict(model, [photo.path]))[0], want)
+
+    def _yolo_result_tags(self, result, want):
         tags, people = [], 0
-        for result in model.predict(photo.path, verbose=False,
-                                    conf=0.35):
+        for result in [result]:
             names = result.names or {}
             for box in result.boxes or []:
                 label = names.get(int(box.cls[0]), "")
@@ -371,9 +414,12 @@ class EngineTagger:
 
     def _pose_tags(self, photo):
         model = self._load_yolo(pose=True)
+        return self._pose_result_tags(
+            list(self._predict(model, [photo.path]))[0])
+
+    def _pose_result_tags(self, result):
         tags = []
-        for result in model.predict(photo.path, verbose=False,
-                                    conf=0.35):
+        for result in [result]:
             kpts = getattr(result, "keypoints", None)
             if kpts is None or kpts.conf is None:
                 continue
@@ -466,16 +512,106 @@ class EngineTagger:
                 self._failed.add(eid)
                 self.log(f"מנוע {BY_ID[eid]['name']} מדולג: {e}")
                 continue
-            # replace this engine's old tags, keep everyone else's
-            photo.tags = [t for t in photo.tags
-                          if t.get("source") != f"engine:{eid}"]
-            best = {}
-            for t in tags:
-                if t["score"] > best.get(t["tag"], {}).get("score", -1):
-                    best[t["tag"]] = t
-            photo.tags.extend(best.values())
-            added.extend(best.values())
-            if caption and caption not in (photo.caption or ""):
-                photo.caption = ((photo.caption + " ") if photo.caption
-                                 else "") + caption
+            added.extend(self._merge(photo, eid, tags, caption))
         return added
+
+    @staticmethod
+    def _merge(photo, eid, tags, caption=""):
+        photo.tags = [t for t in photo.tags
+                      if t.get("source") != f"engine:{eid}"]
+        best = {}
+        for t in tags:
+            if t["score"] > best.get(t["tag"], {}).get("score", -1):
+                best[t["tag"]] = t
+        photo.tags.extend(best.values())
+        if caption and caption not in (photo.caption or ""):
+            photo.caption = ((photo.caption + " ")
+                             if photo.caption else "") + caption
+        return list(best.values())
+
+    def tag_batch(self, photos, todo_map=None, dry_run=False):
+        """Fast batched tagging (2.4.0).
+
+        - ONE YOLO pass serves animals+objects (was: two full
+          passes per photo). Batched predict, imgsz=640, GPU half.
+        - Pose batched too. Quality in a thread pool.
+        - OCR/NSFW (heavy) run per photo but only in the heavy
+          pass / when requested.
+        todo_map: path -> engines wanted for that photo (memory
+        subsets). Returns count of photos that got new tags.
+        dry_run: measure only, merge into copies' tags is skipped
+        by caller discarding; here we still compute inference.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+        todo_map = todo_map or {p.path: list(self.enabled)
+                                for p in photos}
+        wanted = {e for t in todo_map.values() for e in t}
+        tagged_paths = set()
+
+        def want(photo, eid):
+            return eid in todo_map.get(photo.path, []) \
+                and eid not in self._failed
+
+        # quality: cheap, parallel
+        if "quality" in wanted and "quality" not in self._failed:
+            qs = [p for p in photos if want(p, "quality")]
+            try:
+                with ThreadPoolExecutor(max_workers=4) as ex:
+                    for photo, tags in zip(
+                            qs, ex.map(self._quality_tags, qs)):
+                        if self._merge(photo, "quality", tags):
+                            tagged_paths.add(photo.path)
+            except Exception as e:
+                self._failed.add("quality")
+                self.log(f"מנוע איכות מדולג: {e}")
+        # YOLO detect: one pass for animals + objects
+        if wanted & {"animals", "objects"}:
+            subset = [p for p in photos
+                      if want(p, "animals") or want(p, "objects")]
+            if subset:
+                try:
+                    model = self._load_yolo(pose=False)
+                    results = list(self._predict(
+                        model, [p.path for p in subset]))
+                    for photo, result in zip(subset, results):
+                        for eid in ("animals", "objects"):
+                            if want(photo, eid):
+                                tags = self._yolo_result_tags(
+                                    result, eid)
+                                if self._merge(photo, eid, tags):
+                                    tagged_paths.add(photo.path)
+                except Exception as e:
+                    self._failed |= {"animals", "objects"}
+                    self.log(f"מנוע YOLO מדולג: {e}")
+        # pose: batched
+        if "body-pose" in wanted:
+            subset = [p for p in photos if want(p, "body-pose")]
+            if subset:
+                try:
+                    model = self._load_yolo(pose=True)
+                    results = list(self._predict(
+                        model, [p.path for p in subset]))
+                    for photo, result in zip(subset, results):
+                        tags = self._pose_result_tags(result)
+                        if self._merge(photo, "body-pose", tags):
+                            tagged_paths.add(photo.path)
+                except Exception as e:
+                    self._failed.add("body-pose")
+                    self.log(f"מנוע גוף מדולג: {e}")
+        # heavy: OCR / NSFW
+        for eid, fn in (("ocr", self._ocr_tags),
+                        ("nsfw", self._nsfw_tags)):
+            if eid not in wanted or eid in self._failed:
+                continue
+            for photo in photos:
+                if not want(photo, eid):
+                    continue
+                try:
+                    tags, caption = fn(photo)
+                except Exception as e:
+                    self._failed.add(eid)
+                    self.log(f"מנוע {BY_ID[eid]['name']} מדולג: {e}")
+                    break
+                if self._merge(photo, eid, tags, caption):
+                    tagged_paths.add(photo.path)
+        return len(tagged_paths)

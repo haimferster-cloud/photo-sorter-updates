@@ -113,6 +113,11 @@ class Job:
         self.last_activity = self.started  # heartbeat for the banner
         self.done_cost = 0.0         # cost-weighted progress (ETA)
         self.total_cost = None
+        self.background = False      # 2.4.0 separate worker process
+        self.bg_ids = []
+        self.workers = 0
+        self.device = ""
+        self.measured_rate = None
         from .pipeline import StableEta
         self._eta = StableEta()
 
@@ -233,7 +238,11 @@ class Job:
                             else None),
                 "elapsed_sec": round(elapsed),
                 "eta_sec": (round(eta) if eta is not None else None),
-                "rate_per_sec": (round(rate, 2) if rate else None)}
+                "rate_per_sec": (round(self.measured_rate, 2)
+                                 if self.measured_rate else
+                                 round(rate, 2) if rate else None),
+                "background": self.background,
+                "workers": self.workers, "device": self.device}
 
 
 class LiveChunkProgress:
@@ -970,17 +979,98 @@ class Gallery:
                       {"cloud_prompt_snoozed_until": until})
         return {"ok": True, "snoozed_until": until}
 
+    def _sync_background_job(self, job):
+        """Mirror persistent bg_jobs progress into the UI job.
+        Works after window/server close+reopen: state is in DB,
+        workers are separate processes (2.4.0)."""
+        from . import background
+        states = [background.job_state(self.db_path, i)
+                  for i in job.bg_ids]
+        states = [x for x in states if x]
+        if not states:
+            return job
+        cur = next((x for x in states
+                    if x["status"] in ("pending", "running")),
+                   states[-1])
+        total = sum(x["total"] for x in states)
+        done = sum(x["done"] for x in states)
+        job.workers = cur.get("workers_alive") or cur.get("workers") or 0
+        job.device = cur.get("device") or ""
+        job.measured_rate = cur.get("rate") or None
+        job.paused = bool(cur.get("paused"))
+        phase = ("שלב מהיר: איכות + חיות/אובייקטים/גוף (באצוות)"
+                 if cur["phase"] == "fast" else
+                 "שלב כבד: OCR + צניעות")
+        job.set_progress(
+            phase=f"רקע אמיתי · {phase} · אפשר לסגור חלון",
+            done=done, total=total or None, found=total,
+            current=cur.get("current") or None)
+        job.last_activity = cur.get("heartbeat") or time.time()
+        if all(x["status"] in ("done", "cancelled", "error")
+               for x in states):
+            tagged = sum(x["tagged"] for x in states)
+            skipped = sum(x["skipped"] for x in states)
+            cancelled = any(x["status"] == "cancelled"
+                            for x in states)
+            job.finish("done",
+                       ("תיוג רקע נעצר לבקשתך; מה שסומן נשמר וימשיך "
+                        "מהזיכרון בהרצה הבאה." if cancelled else
+                        f"תיוג רקע הסתיים: {tagged:,} תמונות קיבלו "
+                        f"תגים · {skipped:,} דולגו מהזיכרון."))
+        return job
+
+    def _background_job_obj(self, bg_ids):
+        job = Job("engines", "תיוג במנועים מקומיים — ברקע", {})
+        job.background = True
+        job.bg_ids = list(bg_ids)
+        job.id = f"bg-{bg_ids[0]}" if bg_ids else job.id
+        with self._jobs_lock:
+            self.jobs[job.id] = job
+        return self._sync_background_job(job)
+
     def active_job(self):
         """Latest running (or just-finished) job, so a page refresh
-        mid-scan re-attaches to the live progress panel."""
+        mid-scan re-attaches to the live progress panel. Background
+        tagging re-attaches from DB even after server restart."""
         with self._jobs_lock:
             jobs = sorted(self.jobs.values(), key=lambda j: j.started)
         for job in reversed(jobs):
+            if getattr(job, "background", False) and \
+                    job.status == "running":
+                self._sync_background_job(job)
             if job.status == "running":
                 return job.as_dict()
+        try:
+            from . import background
+            state = background.job_state(self.db_path)
+            if state and state["status"] in ("pending", "running"):
+                # find the pair: fast+heavy created together
+                job = self._background_job_obj([state["id"]])
+                # widen to pair ids via created window in DB
+                import sqlite3
+                db = sqlite3.connect(str(self.db_path))
+                ids = [r[0] for r in db.execute(
+                    "SELECT id FROM bg_jobs WHERE kind='engines' AND "
+                    "created>=? AND created<? ORDER BY id",
+                    (state["created"] - 5, state["created"] + 5))]
+                db.close()
+                if ids:
+                    job.bg_ids = ids
+                    self._sync_background_job(job)
+                return job.as_dict()
+        except Exception:
+            pass
         if jobs and time.time() - (jobs[-1].finished or 0) < 120:
             return jobs[-1].as_dict()
         return None
+
+    def background_state(self):
+        from . import background
+        state = background.job_state(self.db_path)
+        return {"job": state,
+                "workers": background.worker_count(),
+                "gpu": background.gpu_available(),
+                "scheduled_task": background.scheduled_task_state()}
 
     # ------------------------------------------------ pipeline 1.6.0
     def _queue(self):
@@ -1746,13 +1836,15 @@ class Gallery:
                     "transfer": 0.45 if needs_transfer else 0.02,
                     "scan": 0.25,
                     "tag": 0.30 if heavy_tag else 0.08})
+            # Parallel transfer (2.4.0): ADB/cloud pulls are I/O
+            # subprocesses; 4 at once, order preserved for scan.
+            from concurrent.futures import ThreadPoolExecutor
             ready, failed = [], []
-            for i, item in enumerate(batch, 1):
-                live.heartbeat("transfer", i - 1, len(batch),
-                               current=item.get("remote_path")
-                               or item["path"],
-                               source=source_label(item["source"]))
-                if self._ensure_local(item, job):
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                results = list(ex.map(
+                    lambda it: self._ensure_local(it, job), batch))
+            for i, (item, ok) in enumerate(zip(batch, results), 1):
+                if ok:
                     ready.append(item)
                 else:
                     failed.append(item["path"])
@@ -1803,6 +1895,28 @@ class Gallery:
             # the banner never sits on a stale stage counter.
             live.advance("scan", scan_total, scan_total, force=True)
             tier_by_path = {b["path"]: b["tier"] for b in batch}
+            # Batched engine tagging for the chunk (2.4.0): one
+            # YOLO pass, fast engines; heavy OCR/NSFW are left to
+            # the background heavy pass so deep scan stays fast.
+            if engine_tagger.enabled:
+                subset = [p for p in photos_all
+                          if tier_by_path.get(p.path, 3) < 4
+                          and not is_software_photo(p)]
+                if subset:
+                    from .background import FAST_ENGINES
+                    fast = [e for e in engine_tagger.enabled
+                            if e in FAST_ENGINES]
+                    if fast:
+                        bt = type(engine_tagger)(
+                            fast,
+                            allow_download=engine_tagger.allow_download,
+                            log=job.say)
+                        bt._yolo, bt._pose = (engine_tagger._yolo,
+                                              engine_tagger._pose)
+                        bt._failed = engine_tagger._failed
+                        bt.tag_batch(subset)
+                        engine_tagger._yolo = bt._yolo
+                        engine_tagger._pose = bt._pose
             for i, photo in enumerate(photos_all, 1):
                 if job.cancelled:
                     break
@@ -1818,8 +1932,7 @@ class Gallery:
                         vec = tagger.embed(photo)
                         if vec:
                             index.set_embedding(photo.path, vec)
-                if photo_tier < 4 and not is_software_photo(photo):
-                    engine_tagger.tag(photo)
+                # engines already batched above (fast pass)
                 if face_engine and face_clusters and photo_tier < 4 \
                         and not is_software_photo(photo) and \
                         not face_clusters.is_done(
@@ -1891,7 +2004,8 @@ class Gallery:
     def engines_state(self):
         from .engines import catalog_state
         enabled = load_settings(self.db_path).get("engines_enabled", {})
-        return {"engines": catalog_state(enabled)}
+        return {"engines": catalog_state(enabled),
+                "background": self.background_state()}
 
     def set_engine_enabled(self, engine_id, enabled):
         from .engines import BY_ID, default_enabled
@@ -2037,8 +2151,24 @@ class Gallery:
             "engine-install": "התקנת מנוע מקומי",
             "adb-install": "התקנת ADB (platform-tools)",
         }
+        if kind == "engines":
+            # 2.4.0: persistent queue + detached worker processes.
+            # UI stays free, other jobs can run, closing the window
+            # does not stop tagging.
+            from . import background
+            ids = background.enqueue_engines(
+                self.db_path, self._enabled_engines(options))
+            if not ids:
+                return {"error": "לא הופעל מנוע תיוג מקומי"}
+            background.spawn_supervisor(self.db_path, self.trash_dir)
+            job = self._background_job_obj(ids)
+            job.say("נכנס לתור רקע קבוע: שלב מהיר קודם, כבד אחר כך. "
+                    "אפשר לסגור את החלון — העבודה ממשיכה.")
+            return {"job": job.as_dict()}
         with self._jobs_lock:
-            if any(j.status == "running" for j in self.jobs.values()):
+            if any(j.status == "running" and
+                   not getattr(j, "background", False)
+                   for j in self.jobs.values()):
                 return {"error": "כבר רצה משימה — חכה שתסתיים"}
             job = Job(kind, titles.get(kind, kind), options or {})
             self.jobs[job.id] = job
@@ -2496,8 +2626,17 @@ def make_handler(gallery: Gallery):
                 if path == "/api/job":
                     job = gallery.jobs.get(params.get("id", [""])[0])
                     if not job:
+                        active = gallery.active_job()
+                        if active and active["id"] == \
+                                params.get("id", [""])[0]:
+                            return self._send(200, {"job": active})
                         return self._send(404, {"error": "no job"})
+                    if getattr(job, "background", False) and \
+                            job.status == "running":
+                        gallery._sync_background_job(job)
                     return self._send(200, {"job": job.as_dict()})
+                if path == "/api/background":
+                    return self._send(200, gallery.background_state())
                 if path == "/api/restart-state":
                     return self._send(200, {
                         "restart": gallery.pop_restart_state()})
@@ -2644,6 +2783,14 @@ def make_handler(gallery: Gallery):
                     if not job:
                         return self._send(404, {"error": "no job"})
                     action = body.get("action")
+                    if getattr(job, "background", False):
+                        from . import background
+                        background.control(gallery.db_path, action)
+                        if action == "resume":
+                            background.spawn_supervisor(
+                                gallery.db_path, gallery.trash_dir)
+                        gallery._sync_background_job(job)
+                        return self._send(200, {"job": job.as_dict()})
                     if action == "pause":
                         job.paused = True
                     elif action == "resume":
@@ -2698,6 +2845,22 @@ def make_handler(gallery: Gallery):
                     if gallery.on_restart:
                         threading.Timer(0.8, gallery.on_restart).start()
                     return self._send(200, result)
+                if parsed.path == "/api/background/task":
+                    if not body.get("confirm"):
+                        return self._send(400, {
+                            "error": "חסר אישור משימת רקע"})
+                    from . import background
+                    if body.get("action") == "remove":
+                        result = background.remove_scheduled_task()
+                    else:
+                        result = background.install_scheduled_task(
+                            gallery.db_path)
+                    return self._send(200 if result.get("ok")
+                                      else 400, result)
+                if parsed.path == "/api/background/benchmark":
+                    from . import background
+                    return self._send(200, background.benchmark(
+                        gallery.db_path))
                 if parsed.path == "/api/shutdown":
                     if not body.get("confirm"):
                         return self._send(400, {

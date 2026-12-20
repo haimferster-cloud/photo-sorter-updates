@@ -683,3 +683,23 @@ placeholder ב-`stat`. שום קובץ ענן לא נפתח לצורך סיוו�
   לתמונות/שנייה. `observe_chunk` בסוף צ'אנק נשאר כמקודם.
 - `scan_files` מקבל `progress(i, n)` מה-`_deep` (היה קיים
   ב-core, לא חובר). בלי שינוי סכמה/אינדקס/מחיקה.
+
+## 2.4.0 — עבודת רקע אמיתית (`background.py`)
+- תיוג מנועים: תור קבוע `bg_jobs` ב-SQLite, supervisor מנותק
+  (pythonw, DETACHED, below-normal) שמפעיל N workers (2–4 לפי
+  ליבות, `PHOTO_SORTER_WORKERS` לעקיפה). סגירת חלון/שרת לא
+  עוצרת; `active_job` מתחבר מחדש מה-DB. שלב fast
+  (quality/animals/objects/body-pose) לפני heavy (ocr/nsfw),
+  barrier לפי סדר התור. shard דטרמיניסטי crc32(path)%workers,
+  done counter אטומי, heartbeat+rate מדוד לכל worker, שחזור
+  מ-worker מת דרך `engine_done` (ריצה חוזרת מדלגת על גמורות).
+- `engines.EngineTagger.tag_batch`: YOLO אחד לחיות+אובייקטים,
+  predict באצווה imgsz=640, CUDA half כשיש, pose באצווה,
+  quality ב-thread pool. `EngineDone.mark_many` טרנזקציה אחת.
+  אינדקס WAL+busy_timeout; `upsert_many` קורא רק נתיבי האצווה.
+- סריקה עמוקה: העברת ADB/ענן ThreadPool(4), תיוג מנועים
+  מהיר באצווה לצ'אנק; כבד נשאר לשלב הרקע הכבד.
+- משימה מתוזמנת Windows `PhotoGalleryBackgroundWorker`
+  (schtasks, כל 10 דקות, pythonw מוסתר) — רק באישור מפורש
+  בממשק/CLI `--yes`. CLI: `background-worker [--shard N]`,
+  `background status|install-task|remove-task|benchmark`.

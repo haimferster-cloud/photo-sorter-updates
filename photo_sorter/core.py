@@ -724,7 +724,16 @@ class LocalClipTagger:
 class Index:
     def __init__(self, db_path: Path):
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(db_path), timeout=30)
+        self.db = sqlite3.connect(str(db_path), timeout=60)
+        # WAL (2.4.0): background workers write while the UI reads,
+        # without locking each other out.
+        for pragma in ("PRAGMA journal_mode=WAL",
+                       "PRAGMA synchronous=NORMAL",
+                       "PRAGMA busy_timeout=60000"):
+            try:
+                self.db.execute(pragma)
+            except Exception:
+                pass
         self.db.execute("""CREATE TABLE IF NOT EXISTS photos(
             path TEXT PRIMARY KEY, size INTEGER, mtime REAL, sha256 TEXT,
             ahash TEXT, width INTEGER, height INTEGER, blur REAL,
@@ -753,8 +762,16 @@ class Index:
         # preserve caption/people/remote/cloud already stored if new scan lacks them
         existing = {}
         try:
-            existing = {r[0]: r[1:] for r in self.db.execute(
-                "SELECT path, remote_path, cloud_id, caption, people FROM photos")}
+            # Only the batch's paths (2.4.0), not the whole index
+            # on every flush.
+            paths = [p.path for p in photos]
+            for i in range(0, len(paths), 500):
+                part = paths[i:i + 500]
+                q = ("SELECT path, remote_path, cloud_id, caption,"
+                     " people FROM photos WHERE path IN (%s)"
+                     % ",".join("?" * len(part)))
+                for r in self.db.execute(q, part):
+                    existing[r[0]] = r[1:]
         except Exception:
             pass
         rows = []

@@ -1152,6 +1152,9 @@ function renderJob(job) {
   $("#job-cancel").hidden = !running;
   state.currentJob = job.id;
   const meta = [];
+  if (job.background) meta.push("🌙 רקע אמיתי — אפשר לסגור חלון");
+  if (job.workers) meta.push(`${fmtNum(job.workers)} workers`);
+  if (job.device) meta.push(job.device);
   if (job.source) meta.push(`מקור: ${job.source}`);
   meta.push(`זמן שעבר: ${fmtDuration(job.elapsed_sec)}`);
   if (job.status === "running" && job.eta_sec != null)
@@ -1503,7 +1506,24 @@ async function showEngines() {
   const list = $("#engines-list");
   list.innerHTML = "טוען מנועים…";
   try {
-    const {engines} = await api("/api/engines");
+    const {engines, background} = await api("/api/engines");
+    if (background) {
+      const b = background.job;
+      $("#background-line").textContent =
+        `רקע אמיתי: ${background.workers} workers מקבילים` +
+        (background.gpu ? " + GPU" : " (CPU)") +
+        ` · משימה מתוזמנת: ${background.scheduled_task.installed ? "מותקנת ✅" : "לא מותקנת"}` +
+        (b && (b.status === "running" || b.status === "pending")
+          ? ` · עכשיו: ${fmtNum(b.pair_done)}/${fmtNum(b.pair_total)}` +
+            (b.rate ? ` · קצב מדוד ${b.rate.toFixed(1)} תמונות/שנייה` : "")
+          : " · שלב מהיר קודם, כבד אחר כך, סגירת חלון לא עוצרת.");
+      $("#background-task-btn").textContent =
+        background.scheduled_task.installed
+          ? "🕐 הסר משימת רקע מתוזמנת"
+          : "🕐 עבודת רקע גם אחרי סגירה/הפעלה מחדש";
+      $("#background-task-btn").dataset.installed =
+        background.scheduled_task.installed ? "1" : "";
+    }
     list.innerHTML = "";
     for (const e of engines) {
       const card = document.createElement("div");
@@ -1755,3 +1775,17 @@ $("#open-chrome-btn").onclick = async () => {
   catch (err) { toast(err.message, "error"); }
 };
 initExtensionSetting();
+
+$("#background-task-btn").onclick = async (ev) => {
+  const installed = ev.target.dataset.installed === "1";
+  if (!confirm(installed
+      ? "להסיר את משימת הרקע המתוזמנת של Windows?"
+      : "להתקין משימת רקע של Windows? היא תבדוק תור כל 10 דקות " +
+        "ובהתחברות, בלי חלון, ותמשיך תיוג גם כשהגלריה סגורה.")) return;
+  try {
+    const r = await api("/api/background/task", {method: "POST",
+      body: JSON.stringify({confirm: true,
+        action: installed ? "remove" : "install"})});
+    toast(r.message || "בוצע"); showEngines();
+  } catch (e) { toast(e.message, "error"); }
+};

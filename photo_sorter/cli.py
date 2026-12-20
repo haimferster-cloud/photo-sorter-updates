@@ -312,6 +312,18 @@ def main(argv=None):
     p.add_argument("--allow-download", action="store_true",
                    help="אישור הורדת מודל בתיוג")
 
+    p = sub.add_parser("background-worker",
+                       help="עובד רקע: תור קבוע, תהליכים נפרדים, "
+                            "ממשיך גם כשהחלון סגור")
+    p.add_argument("--shard", type=int, default=None)
+    p.add_argument("--workers", type=int, default=None)
+    p = sub.add_parser("background",
+                       help="סטטוס רקע / משימה מתוזמנת / מדידת קצב")
+    p.add_argument("action", nargs="?", default="status",
+                   choices=["status", "install-task",
+                            "remove-task", "benchmark"])
+    p.add_argument("--yes", action="store_true",
+                   help="אישור התקנה/הסרה של משימה מתוזמנת")
     sub.add_parser("restore", help="שחזר מהפח המקומי")
     sub.add_parser("version", help="הצג גרסה מותקנת")
     p = sub.add_parser("update-check", help="בדוק אם יש גרסה חדשה")
@@ -962,6 +974,35 @@ def main(argv=None):
         print(f"סה\"כ באינדקס (גלריה אחת): {index.count()} מכל המקורות")
         return 0
 
+    if args.cmd == "background-worker":
+        from . import background
+        if args.shard is not None:
+            return background.worker_child(
+                Path(args.db), args.shard,
+                args.workers or background.worker_count())
+        return background.supervisor(Path(args.db), args.workers)
+
+    if args.cmd == "background":
+        from . import background
+        if args.action == "status":
+            state = background.job_state(Path(args.db))
+            print(f"workers={background.worker_count()} "
+                  f"gpu={background.gpu_available()} "
+                  f"scheduled={background.scheduled_task_state()}")
+            print(state or "אין עבודת רקע")
+            return 0
+        if args.action == "benchmark":
+            print(background.benchmark(Path(args.db)))
+            return 0
+        if not args.yes:
+            print("לאישור הוסף --yes")
+            return 0
+        result = (background.install_scheduled_task(Path(args.db))
+                  if args.action == "install-task"
+                  else background.remove_scheduled_task())
+        print(result["message"])
+        return 0 if result.get("ok") else 1
+
     if args.cmd == "engines":
         from .engines import catalog_state
         from .webapp import Gallery, load_settings
@@ -989,10 +1030,17 @@ def main(argv=None):
             gallery._run_job(job, {"engines": ids,
                                    "allow_download": True})
         else:
-            job = Job("engines", "engines")
-            gallery.jobs[job.id] = job
-            gallery._run_job(job, {
-                "allow_download": args.allow_download})
+            # Parallel background workers, waited on here so CLI
+            # still reports a final measured rate.
+            from . import background
+            ids = background.enqueue_engines(
+                Path(args.db), gallery._enabled_engines({}))
+            print(f"תור רקע: {ids} · "
+                  f"{background.worker_count()} workers")
+            background.supervisor(Path(args.db))
+            state = background.job_state(Path(args.db), ids[-1])
+            print(state)
+            return 0
         for line in job.log:
             print(line)
         return 0 if job.status == "done" else 1
