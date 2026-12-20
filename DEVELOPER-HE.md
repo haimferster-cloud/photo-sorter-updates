@@ -349,7 +349,7 @@ python -m photo_sorter version
   דרך API + אישור נפרד לכל מקור (`cloud_confirm`).
 
 
-## שכבת הבנת מקור (1.7.0)
+## שכבת הבנת מקור (1.8.0)
 
 `photo_sorter/origin.py` מסווג כל תיקייה/תמונה: `local`,
 `synced_active`, `synced_disconnected`, `cloud_placeholder`,

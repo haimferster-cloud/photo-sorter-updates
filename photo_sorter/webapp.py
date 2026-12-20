@@ -70,9 +70,10 @@ class Job:
     needs a console window to see how a scan is doing.
     """
 
-    def __init__(self, kind, title):
+    def __init__(self, kind, title, options=None):
         self.id = secrets.token_hex(6)
         self.kind = kind
+        self.options = options or {}
         self.title = title
         self.status = "running"      # running | done | error
         self.progress = ""           # human line, e.g. "סורק 1,240"
@@ -216,6 +217,7 @@ class Gallery:
         self.thumb_dir = self.db_path.parent / "thumbs"
         self.thumb_dir.mkdir(parents=True, exist_ok=True)
         self.on_shutdown = None      # set by run_web (no console needed)
+        self.on_restart = None       # set by run_web (update restart)
         Index(self.db_path)          # create schema up-front
 
     # ------------------------------------------------------------ data
@@ -830,6 +832,52 @@ class Gallery:
                 "missing": len(missing), "queue": counts,
                 "job": started.get("job"), "error": started.get("error")}
 
+
+    # ------------------------------------------------ update restart 1.8.0
+    def _restart_state_path(self):
+        return self.db_path.parent / "restart-state.json"
+
+    def save_restart_state(self, ui_state, from_version="", to_version=""):
+        """Persist UI place + running job so an update restart lands
+        exactly where the user was, and a running scan resumes."""
+        job = None
+        with self._jobs_lock:
+            running = [j for j in self.jobs.values()
+                       if j.status == "running"]
+        if running:
+            j = sorted(running, key=lambda x: x.started)[-1]
+            job = {"kind": j.kind, "options": j.options,
+                   "title": j.title}
+        data = {"saved_at": time.time(), "ui_state": ui_state or {},
+                "job": job, "from_version": from_version,
+                "to_version": to_version}
+        p = self._restart_state_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+        return data
+
+    def pop_restart_state(self):
+        """Read+consume restart state (fresh only, <15 min)."""
+        p = self._restart_state_path()
+        try:
+            data = json.loads(p.read_text("utf-8"))
+            p.unlink()
+        except Exception:
+            return None
+        if time.time() - float(data.get("saved_at") or 0) > 900:
+            return None
+        return data
+
+    def peek_restart_job(self):
+        try:
+            data = json.loads(
+                self._restart_state_path().read_text("utf-8"))
+        except Exception:
+            return None
+        if time.time() - float(data.get("saved_at") or 0) > 900:
+            return None
+        return data.get("job")
+
     def resume_pending(self):
         """After closing/reopening: approved chunks resume by
         themselves in the background (approval already given)."""
@@ -1078,7 +1126,7 @@ class Gallery:
         with self._jobs_lock:
             if any(j.status == "running" for j in self.jobs.values()):
                 return {"error": "כבר רצה משימה — חכה שתסתיים"}
-            job = Job(kind, titles.get(kind, kind))
+            job = Job(kind, titles.get(kind, kind), options or {})
             self.jobs[job.id] = job
         thread = threading.Thread(target=self._run_job,
                                   args=(job, options or {}), daemon=True)
@@ -1441,6 +1489,9 @@ def make_handler(gallery: Gallery):
                     if not job:
                         return self._send(404, {"error": "no job"})
                     return self._send(200, {"job": job.as_dict()})
+                if path == "/api/restart-state":
+                    return self._send(200, {
+                        "restart": gallery.pop_restart_state()})
                 if path == "/api/version":
                     from . import updater
                     return self._send(200, {
@@ -1531,24 +1582,30 @@ def make_handler(gallery: Gallery):
                     from . import updater
                     return self._send(200, {"update_url":
                         updater.set_update_url(body.get("url", ""))})
-                if parsed.path == "/api/update/apply":
+                if parsed.path in ("/api/update/apply",
+                                   "/api/update/rollback"):
                     if not body.get("confirm"):
                         return self._send(400, {
                             "error": "חסר אישור עדכון מפורש"})
                     from . import updater
                     try:
-                        return self._send(200, updater.apply_update())
+                        before = updater.current_version()
+                        result = (updater.apply_update()
+                                  if parsed.path.endswith("apply")
+                                  else updater.rollback())
                     except Exception as e:
                         return self._send(400, {"error": str(e)})
-                if parsed.path == "/api/update/rollback":
-                    if not body.get("confirm"):
-                        return self._send(400, {
-                            "error": "חסר אישור שחזור מפורש"})
-                    from . import updater
-                    try:
-                        return self._send(200, updater.rollback())
-                    except Exception as e:
-                        return self._send(400, {"error": str(e)})
+                    if not result.get("updated", True):
+                        return self._send(200, result)
+                    # One click: download+replace done above; now save
+                    # place + running scan and restart ourselves.
+                    gallery.save_restart_state(
+                        body.get("ui_state") or {}, before,
+                        result.get("version", ""))
+                    result = {**result, "restarting": True}
+                    if gallery.on_restart:
+                        threading.Timer(0.8, gallery.on_restart).start()
+                    return self._send(200, result)
                 if parsed.path == "/api/shutdown":
                     if not body.get("confirm"):
                         return self._send(400, {
@@ -1696,9 +1753,42 @@ def _already_running(port):
         return False
 
 
-def run_web(db_path: Path, trash_dir: Path, port=8765, open_browser=True):
+def _spawn_restart(port, db_path, trash_dir):
+    """Spawn the new version hidden (pythonw, no black window).
+    It waits for this process to free the port, then serves; the
+    existing app window polls and reloads itself in place."""
+    exe = sys.executable or "python"
+    if os.name == "nt" and exe.lower().endswith("python.exe"):
+        pyw = Path(exe).with_name("pythonw.exe")
+        if pyw.exists():
+            exe = str(pyw)
+    app_root = Path(__file__).resolve().parent.parent
+    cmd = [exe, "-m", "photo_sorter", "--db", str(db_path),
+           "--trash", str(trash_dir), "gui", "--port", str(port),
+           "--no-browser", "--restart-wait", "60"]
+    kwargs = {"cwd": str(app_root), "stdout": subprocess.DEVNULL,
+              "stderr": subprocess.DEVNULL,
+              "stdin": subprocess.DEVNULL}
+    if os.name == "nt":
+        kwargs["creationflags"] = (getattr(subprocess,
+                                           "DETACHED_PROCESS", 0)
+                                   | getattr(subprocess,
+                                             "CREATE_NO_WINDOW", 0))
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(cmd, **kwargs)
+
+
+def run_web(db_path: Path, trash_dir: Path, port=8765, open_browser=True,
+            restart_wait=0):
     _setup_file_log(db_path)
     url = f"http://127.0.0.1:{port}/"
+    if restart_wait:
+        # New version after an update: wait for the old server to
+        # exit and free the port instead of just opening a window.
+        deadline = time.time() + restart_wait
+        while time.time() < deadline and _already_running(port):
+            time.sleep(0.4)
     if _already_running(port):
         print(f"הגלריה כבר רצה: {url} — פותח חלון בלבד")
         if open_browser:
@@ -1722,7 +1812,29 @@ def run_web(db_path: Path, trash_dir: Path, port=8765, open_browser=True):
     url = f"http://127.0.0.1:{port}/"
     gallery.on_shutdown = server.shutdown
     gallery.port = port
-    gallery.resume_pending()  # approved chunks continue by themselves
+
+    def _restart():
+        try:
+            _spawn_restart(port, db_path, trash_dir)
+        except Exception:
+            traceback.print_exc()
+            return
+        time.sleep(0.4)
+        try:
+            server.shutdown()
+        finally:
+            os._exit(0)  # free the port for the new version now
+    gallery.on_restart = _restart
+    # A scan that was running across the update resumes by itself;
+    # deep chunks also resume via the persistent queue.
+    saved_job = gallery.peek_restart_job()
+    resumed = gallery.resume_pending()
+    if saved_job and not resumed and saved_job.get("kind") != "deep":
+        try:
+            gallery.start_job(saved_job["kind"],
+                              saved_job.get("options") or {})
+        except Exception:
+            traceback.print_exc()
     print(f"גלריית התמונות פתוחה בכתובת: {url}")
     print("הכול מקומי. סגירה מהכפתור בממשק (⏻) — בלי חלון שחור.")
     if open_browser:

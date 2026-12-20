@@ -820,61 +820,139 @@ $("#faces-run").onclick = async () => {
 };
 
 /* ---------------------------------------------------------- updates */
+/* 1.8.0: one click — check, download, replace, restart by itself.
+   The window stays open, shows progress, polls until the new
+   server answers, then reloads in place and restores the exact
+   gallery place (filters/search/scroll/lightbox/selection).
+   A running scan is saved server-side and resumes after restart. */
 async function showVersion() {
   try {
     const v = await api("/api/version");
     $("#version-line").textContent = `גרסה ${v.version}`;
   } catch (e) { /* version line is best-effort */ }
 }
+function captureUiState() {
+  return {
+    view: state.view, source: state.source, category: state.category,
+    person: state.person, q: state.q, sort: state.sort,
+    showSoftware: state.showSoftware,
+    selected: [...state.selected],
+    scrollY: window.scrollY,
+    lightboxPath: state.lbIndex >= 0 && state.photos[state.lbIndex]
+      ? state.photos[state.lbIndex].path : "",
+  };
+}
+function updateOverlay(text) {
+  let el = $("#update-overlay");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "update-overlay";
+    el.style.cssText = "position:fixed;inset:0;z-index:9999;display:grid;" +
+      "place-items:center;background:rgba(10,8,20,.88);color:#fff;" +
+      "text-align:center;padding:24px;font-family:inherit";
+    el.innerHTML = '<div><div style="font-size:64px">🔄</div>' +
+      '<h1 id="update-overlay-title">מעדכן…</h1>' +
+      '<p id="update-overlay-text"></p></div>';
+    document.body.appendChild(el);
+  }
+  $("#update-overlay-text").textContent = text;
+  return el;
+}
+async function waitForRestart(latest) {
+  updateOverlay(`עודכן לגרסה ${latest} 🎉 מפעיל את הגלריה מחדש לבד, ` +
+                "וחוזר בדיוק לאותו מקום…");
+  let sawDown = false;
+  for (let i = 0; i < 90; i++) {
+    await new Promise((r) => setTimeout(r, 1000));
+    try {
+      const res = await fetch("/", {cache: "no-store"});
+      if (!res.ok) throw new Error("down");
+      if (sawDown) { location.reload(); return; }
+    } catch (e) { sawDown = true; }
+  }
+  updateOverlay("ההפעלה מחדש לוקחת זמן. אם הגלריה לא חזרה, " +
+                "פתח אותה מהאייקון בשולחן העבודה.");
+}
 $("#update-btn").onclick = async () => {
+  const btn = $("#update-btn");
+  btn.disabled = true;
   try {
+    updateOverlay("בודק אם יש גרסה חדשה…");
     let info;
     try {
       info = await api("/api/update/check");
     } catch (e) {
+      $("#update-overlay")?.remove();
       toast("בדיקת העדכונים נכשלה — לא הצלחתי להגיע לערוץ " +
             "העדכונים ב-GitHub. בדוק חיבור לאינטרנט ונסה שוב. " +
             "(" + e.message + ")", "error");
       return;
     }
     if (!info.update_available) {
+      $("#update-overlay")?.remove();
       toast(`אתה על הגרסה האחרונה (${info.current}) 👑`);
       return;
     }
-    const answer = await askConfirm({
-      title: `🔄 גרסה חדשה ${info.latest}`,
-      text: `מותקן ${info.current}. ${info.changelog || ""}\n` +
-            "העדכון מחליף קבצי תוכנית בלבד — האינדקס, ההגדרות " +
-            "והתמונות לא נוגעים. הגרסה הקודמת מגובה אוטומטית.",
-      okText: "עדכן עכשיו",
-    });
-    if (!answer) return;
+    updateOverlay(`מוריד ומחליף לגרסה ${info.latest}… ` +
+                  "האינדקס והתמונות לא נוגעים, סריקה שרצה תמשיך.");
+    const ui = captureUiState();
+    localStorage.setItem("photo-sorter-restart-ui", JSON.stringify(ui));
     const r = await api("/api/update/apply", {method: "POST",
-      body: JSON.stringify({confirm: true})});
-    toast(`עודכן לגרסה ${r.version} 🎉 סגור את הגלריה מהכפתור בממשק (⏻) ` +
-          "ופתח שוב מהאייקון בשולחן העבודה.");
-    $("#shutdown-btn").onclick = async () => {
-  const answer = await askConfirm({
-    title: "⏻ לסגור את הגלריה?",
-    text: "השרת המקומי ייסגר. לפתיחה מחדש: לחיצה על האייקון " +
-          "\"גלריית התמונות שלי\" בשולחן העבודה.",
-    okText: "כן, סגור",
-  });
-  if (!answer) return;
+      body: JSON.stringify({confirm: true, ui_state: ui})});
+    if (!r.restarting) {
+      $("#update-overlay")?.remove();
+      toast(`עודכן לגרסה ${r.version} 🎉`);
+      showVersion();
+      return;
+    }
+    await waitForRestart(r.version || info.latest);
+  } catch (e) {
+    $("#update-overlay")?.remove();
+    toast(e.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+};
+async function restoreAfterRestart() {
+  let ui = null;
   try {
-    await api("/api/shutdown", {method: "POST",
-      body: JSON.stringify({confirm: true})});
-  } catch (e) { /* server may already be down */ }
-  document.body.innerHTML =
-    '<div style="display:grid;place-items:center;height:100vh;' +
-    'font-family:inherit;text-align:center;padding:24px">' +
-    '<div><div style="font-size:64px">👑</div>' +
-    '<h1>הגלריה נסגרה, חיים המלך</h1>' +
-    '<p>לפתיחה מחדש לחץ על האייקון בשולחן העבודה.</p></div></div>';
-};
+    const r = await api("/api/restart-state");
+    ui = r.restart && r.restart.ui_state;
+    if (r.restart) {
+      toast(`הגלריה הופעלה מחדש בגרסה חדשה 🎉 חזרת לאותו מקום` +
+            (r.restart.job ? ", והסריקה ממשיכה ברקע" : ""));
+    }
+  } catch (e) { /* not a restart */ }
+  if (!ui) {
+    try {
+      ui = JSON.parse(localStorage.getItem(
+        "photo-sorter-restart-ui") || "null");
+    } catch (e) { ui = null; }
+  }
+  localStorage.removeItem("photo-sorter-restart-ui");
+  if (!ui) return false;
+  state.view = ui.view || "all";
+  state.source = ui.source || "";
+  state.category = ui.category || "";
+  state.person = ui.person || "";
+  state.q = ui.q || "";
+  state.sort = ui.sort || "new";
+  state.showSoftware = !!ui.showSoftware;
+  state.selected = new Set(ui.selected || []);
+  $("#search").value = state.q;
+  $("#search-clear").hidden = !state.q;
+  $("#sort").value = state.sort;
+  $$(".nav-item").forEach((b) =>
+    b.classList.toggle("active", b.dataset.view === state.view));
+  await load();
+  if (ui.scrollY) window.scrollTo(0, ui.scrollY);
+  if (ui.lightboxPath) {
+    const i = state.photos.findIndex((p) => p.path === ui.lightboxPath);
+    if (i >= 0) openLightbox(i);
+  }
+  return true;
+}
 showVersion();
-  } catch (e) { toast(e.message, "error"); }
-};
 $("#shutdown-btn").onclick = async () => {
   const answer = await askConfirm({
     title: "⏻ לסגור את הגלריה?",
@@ -897,7 +975,7 @@ $("#shutdown-btn").onclick = async () => {
 showVersion();
 
 resetUiState();
-load();
+restoreAfterRestart().then((done) => { if (!done) load(); });
 resumeActiveJob();
 
 /* ---------------------------------- extension control setting */

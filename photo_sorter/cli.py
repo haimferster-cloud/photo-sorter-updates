@@ -284,6 +284,8 @@ def main(argv=None):
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--no-browser", action="store_true",
                    help="אל תפתח דפדפן אוטומטית")
+    p.add_argument("--restart-wait", type=int, default=0,
+                   help="חכה שהשרת הישן ייסגר (הפעלה מחדש אחרי עדכון)")
     p.add_argument("--tk", action="store_true",
                    help="הממשק הישן (tkinter) במקום הגלריה החדשה")
 
@@ -894,7 +896,8 @@ def main(argv=None):
         else:
             from .gui import run_gui
             run_gui(Path(args.db), Path(args.trash), port=args.port,
-                    open_browser=not args.no_browser)
+                    open_browser=not args.no_browser,
+                    restart_wait=args.restart_wait)
         return 0
 
     return 0
