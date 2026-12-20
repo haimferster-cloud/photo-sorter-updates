@@ -176,6 +176,11 @@ def main(argv=None):
     p.add_argument("--dest", default=str(DEFAULT_HOME / "phone_mirror"))
     p.add_argument("--videos", action="store_true")
     p.add_argument("--no-scan", action="store_true", help="רק משוך, בלי לתייג")
+    p.add_argument("--keep-awake", action="store_true",
+                   help="באישורך: מסך ער בזמן הסריקה (svc power "
+                        "stayon), מוחזר בסוף. לא חובה — סריקת "
+                        "רקע עובדת גם עם מסך כבוי/נעול אחרי "
+                        "אישור ראשון")
     _add_model_args(p)
 
     p = sub.add_parser(
@@ -416,6 +421,13 @@ def main(argv=None):
         for dev in phones["devices"]:
             print(f"📱 {dev['label']} ({dev['serial']}, "
                   f"{dev['connection']}): {dev['state_label']}")
+            if dev.get("lock_label"):
+                print(f"   {dev['lock_label']}"
+                      + (" · 🔌 בטעינה" if dev.get("charging")
+                         else "")
+                      + (f" · 🔋 {dev['battery_level']}%"
+                         if dev.get("battery_level") is not None
+                         else ""))
             print(f"   {dev['action']}")
         if not phones["devices"]:
             print("מה לעשות:")
@@ -603,7 +615,8 @@ def main(argv=None):
         return 0
 
     if args.cmd == "adb-pull-all":
-        from .sources import adb_pull_all, phones_state
+        from .sources import (PhoneKeepAwake, adb_pull_all,
+                              phones_state, wait_for_phone_unlock)
         phones = phones_state()
         ready = [d for d in phones["devices"] if d["ready"]
                  and (not args.serial
@@ -618,12 +631,21 @@ def main(argv=None):
             serial = dev["serial"]
             print(f"📱 {dev['label']} ({serial})")
             pull_stats = {}
-            paths, remote_map = adb_pull_all(
-                serial, Path(args.dest),
-                include_videos=args.videos,
-                stats_out=pull_stats,
-                progress=lambda i, n: print(
-                    f"\r  בודק שינויים {i}/{n}", end=""))
+            with PhoneKeepAwake(serial,
+                                enabled=args.keep_awake):
+                paths, remote_map = adb_pull_all(
+                    serial, Path(args.dest),
+                    include_videos=args.videos,
+                    stats_out=pull_stats,
+                    progress=lambda i, n: print(
+                        f"\r  בודק שינויים {i}/{n}", end=""))
+                if not paths and dev.get("locked"):
+                    ok, _power = wait_for_phone_unlock(serial)
+                    if ok:
+                        paths, remote_map = adb_pull_all(
+                            serial, Path(args.dest),
+                            include_videos=args.videos,
+                            stats_out=pull_stats)
             print()
             if not args.no_scan:
                 stats = {}

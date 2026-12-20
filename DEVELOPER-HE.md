@@ -623,3 +623,42 @@ placeholder ב-`stat`. שום קובץ ענן לא נפתח לצורך סיוו�
 - `photo_sorter/procutil.py`: `run_hidden`/`popen_hidden` — הדרך היחידה להריץ subprocess. ב-Windows: `CREATE_NO_WINDOW` + `STARTUPINFO` מוסתר + stdin DEVNULL. אסור `subprocess.run/Popen` ישיר מחוץ ל-procutil (adb/rclone/tasklist/pip/PowerShell הבהבו קונסול תחת pythonw).
 - `sources.phones_state` במטמון 8 שניות (force_search עוקף) — פולינג UI לא מריץ `adb devices` כל שנייה. פולינג משימה ב-JS: 1.5 שניות.
 - restart עדכון: `threading.Event` חד-פעמי ב-`run_web._restart`; קריאה חוזרת לא מפעילה שרת נוסף.
+
+
+## 2.3.0 — סנכרון רקע בלי מסך פתוח
+
+עובדות Android שעליהן זה בנוי: ADB מורשה (RSA "always allow")
+יכול `shell`/`pull` מ-`/sdcard` כשהמסך כבוי/נעול, **אחרי**
+פתיחת נעילה ראשונה מאז הפעלה מחדש (AFU). לפני פתיחה ראשונה
+(BFU) אחסון מוצפן-אישורים לא זמין, וחלק מהיצרנים חוסמים גם
+אחר כך — לכן: נסה inventory קודם בלי להעיר מסך; רק 0+נעול
+=> `wait_for_phone_unlock` (הוראה, עד 10 דקות, המשך אוטומטי,
+בלי עקיפת PIN/ביומטרי). `phone_power_state` קורא
+`dumpsys power/window policy/battery` + settings; פרסר טהור
+`parse_phone_power` לבדיקות.
+
+- **Watcher רקע** (`Gallery._phone_background_watcher`, כל
+  60 שניות, רק אם `phone_background_sync` דולק באישור):
+  `adb_mdns_connect` כל 5 דקות (גילוי `_adb-tls-connect._tcp`,
+  חיבור לטלפון מצומד בבית בלי IP:port ידני), ואז
+  `background_sync_decision` (טהורה): מוכן + (בטעינה או
+  Wi-Fi) + אופציית לילה 22–07 + קירור 4 שעות/טריגר הופעה
+  חדשה => משימת `phone` אינקרמנטלית אחת, `phone_background_last`
+  נשמר ב-settings. מסך נעול לא חוסם.
+- **Keep-awake** (`PhoneKeepAwake`, אופציונלי באישור נפרד,
+  ברירת מחדל כבוי): `svc power stayon true`, הארכת
+  `screen_off_timeout`, wakeup תקופתי (KEYCODE_WAKEUP; אין
+  wake lock של shell). ערכים קודמים משוחזרים ב-`__exit__`
+  גם בשגיאה. לא פותח נעילה.
+- **ענן כמקור:** OneDrive/Dropbox camera-upload + חשבון מחובר
+  בגלריה עובדים כשהטלפון כבוי; Google Photos API לא רואה
+  ספרייה קיימת (Takeout). מתועד בממשק/הוראות.
+- **אפליקציית ליווי:** לא נבנתה כי לא נדרשת לדרך ADB+ענן.
+  תידרש רק להעברה בלי מחשב דולק ובלי ענן, או BFU: אז
+  WorkManager/MediaStore + הרשאות תמונות/התראות/פטור
+  אופטימיזציית סוללה + ערוץ העלאה למחשב/ענן, התקנה וחתימה.
+  זו החלטת מוצר נפרדת, לא הבטחה שקטה.
+- הגדרות: `phone_keep_awake`, `phone_background_sync`,
+  `phone_background_night_only`, `phone_background_last`
+  ב-`settings.json`; `POST /api/settings` חלקי (לא דורס
+  הגדרות אחרות); `POST /api/phones/mdns-connect` עם confirm.

@@ -626,6 +626,12 @@ function renderPhonesCard(wrap) {
       `<div class="cloud-account-main"><b>📱 ${esc(dev.label)}</b>` +
       ` · <span dir="ltr">${esc(dev.serial)}</span> · ${esc(dev.connection)}` +
       `<br>${esc(dev.state_label)}` +
+      (dev.ready ? `<br>${esc(dev.lock_label || "")}` +
+        (dev.screen_on === false ? " · מסך כבוי" : "") +
+        (dev.charging ? " · 🔌 בטעינה" : "") +
+        (dev.battery_level != null ? ` · 🔋 ${dev.battery_level}%` : "") +
+        `<br><span class="cloud-account-sub">סריקת רקע עם מסך ` +
+        `כבוי/נעול אפשרית אחרי אישור ראשון.</span>` : "") +
       `<br><span class="cloud-account-sub">${esc(dev.action)}</span></div>`;
     const rowActions = document.createElement("div");
     rowActions.className = "cloud-actions";
@@ -673,6 +679,78 @@ function renderPhonesCard(wrap) {
     actions.appendChild(installBtn);
   }
   card.appendChild(actions);
+  // 2.3.0 background sync: screen off/locked is fine after the
+  // one-time approval. Toggles need explicit consent to turn on.
+  const bg = document.createElement("div");
+  bg.className = "cloud-setup";
+  const pset = phones.settings || {};
+  bg.innerHTML =
+    `<p class="cloud-desc"><b>🌙 סנכרון רקע בלי לפתוח מסך</b><br>` +
+    `אחרי אישור ראשון (USB debugging + Allow תמיד מהמחשב הזה, ` +
+    `ופתיחת נעילה אחת אחרי הפעלה מחדש של הטלפון) הגלריה ` +
+    `סורקת ברקע גם כשהמסך כבוי/נעול. כשהטלפון בטעינה ו/או ` +
+    `בבית ב-Wi-Fi ADB היא מושכת לבד רק חדשות/שונות.</p>` +
+    `<label><input type="checkbox" data-phone-bg ` +
+    `${pset.phone_background_sync ? "checked" : ""}> ` +
+    `העברה אוטומטית ברקע כשהטלפון בטעינה/בבית</label>` +
+    `<label><input type="checkbox" data-phone-night ` +
+    `${pset.phone_background_night_only ? "checked" : ""}> ` +
+    `רק בלילה (22:00–07:00)</label>` +
+    `<label><input type="checkbox" data-phone-awake ` +
+    `${pset.phone_keep_awake ? "checked" : ""}> ` +
+    `Keep-awake בזמן סריקה (לא חובה; מסך ער כשהטלפון מחובר ` +
+    `לחשמל, מוחזר בסוף)</label>` +
+    `<p class="cloud-desc">☁️ חלופה בלי טלפון פתוח בכלל: ` +
+    `גיבוי תמונות בטלפון ל-OneDrive/Dropbox + חיבור החשבון ` +
+    `למטה — הגלריה סורקת את הענן גם כשהטלפון כבוי. ` +
+    `Google Photos דרך Takeout.</p>`;
+  const savePhoneSetting = async (key, on, title, text) => {
+    if (on) {
+      const answer = await askConfirm({title, text,
+        okText: "כן, הפעל"});
+      if (!answer) { renderCloudAccounts("phones"); return; }
+    }
+    try {
+      await api("/api/settings", {method: "POST",
+        body: JSON.stringify({[key]: on})});
+      cloudState.phones = await api("/api/phones");
+      renderCloudAccounts("phones");
+      toast(on ? "הופעל" : "כובה");
+    } catch (e) { toast(e.message, "error"); }
+  };
+  bg.querySelector("[data-phone-bg]").onchange = (e) =>
+    savePhoneSetting("phone_background_sync", e.target.checked,
+      "🌙 להפעיל סנכרון רקע אוטומטי?",
+      "הגלריה תבדוק כל דקה: טלפון מוכן ב-ADB שבטעינה ו/או " +
+      "בבית ב-Wi-Fi יסונכרן לבד (רק חדשות/שונות), גם עם מסך " +
+      "כבוי/נעול וגם בלילה. המחשב והגלריה צריכים לרוץ. " +
+      "אפשר לכבות בכל רגע.");
+  bg.querySelector("[data-phone-night]").onchange = (e) =>
+    savePhoneSetting("phone_background_night_only", e.target.checked,
+      "רק בלילה?", "סנכרון הרקע ירוץ רק 22:00–07:00.");
+  bg.querySelector("[data-phone-awake]").onchange = (e) =>
+    savePhoneSetting("phone_keep_awake", e.target.checked,
+      "☀️ להפעיל Keep-awake בזמן סריקה?",
+      "בזמן סריקת טלפון בלבד: svc power stayon (מסך ער " +
+      "כשהטלפון מחובר לחשמל/USB), הארכת זמן כיבוי מסך " +
+      "ו-wakeup תקופתי. בסוף הסריקה הכול מוחזר למצב הקודם. " +
+      "זה לא פותח נעילה ולא עוקף PIN/טביעה.");
+  const mdnsBtn = document.createElement("button");
+  mdnsBtn.className = "soft-btn";
+  mdnsBtn.textContent = "📶 חפש טלפון Wi-Fi בבית וחבר לבד";
+  mdnsBtn.onclick = async () => {
+    try {
+      cloudState.phones = await api("/api/phones/mdns-connect", {
+        method: "POST", body: JSON.stringify({confirm: true})});
+      const found = (cloudState.phones.mdns || {}).connected || [];
+      toast(found.length
+        ? `חובר ב-Wi-Fi: ${found.join(", ")}`
+        : "לא נמצא טלפון Wi-Fi ADB ברשת. ודא Wireless debugging דולק וצימוד ראשון נעשה.");
+      renderCloudAccounts("phones");
+    } catch (e) { toast(e.message, "error"); }
+  };
+  bg.appendChild(mdnsBtn);
+  card.appendChild(bg);
   const help = document.createElement("details");
   help.className = "cloud-advanced";
   help.innerHTML = "<summary>איך מחברים טלפון? (USB debugging, אישור RSA, Wi-Fi)</summary>" +

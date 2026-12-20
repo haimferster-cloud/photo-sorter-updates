@@ -454,6 +454,30 @@ PHONE_INSTRUCTIONS = [
     "כמה טלפונים במקביל: חבר את כולם — כל טלפון מופיע כאן "
     "בנפרד לפי שם/מספר סידורי, נסרק כמקור נפרד, ומחיקה "
     "מהטלפון הולכת רק לטלפון של העותק.",
+    "רקע בלי לפתוח מסך: אחרי אישור ראשון (USB debugging + "
+    "Allow תמיד מהמחשב הזה, ופתיחת נעילה אחת אחרי הפעלה מחדש "
+    "של הטלפון), ADB מורשה עובד גם כשהמסך כבוי/נעול — הגלריה "
+    "מנסה לסרוק ברקע בלי להעיר את המסך. רק אם הטלפון הופעל "
+    "מחדש ועדיין לא נפתח פעם אחת, או היצרן חוסם, היא מחכה "
+    "לפתיחת נעילה וממשיכה לבד. היא לא עוקפת PIN/טביעה/פנים.",
+    "סנכרון רקע אוטומטי: במסך הטלפונים אפשר להדליק באישורך "
+    "העברה אוטומטית כשהטלפון בטעינה ו/או בבית ב-Wi-Fi ADB "
+    "(אותה רשת). הגלריה בודקת כל דקה, מחברת לבד טלפון Wi-Fi "
+    "מצומד שנמצא ברשת (mDNS), ומושכת רק חדשות/שונות — גם "
+    "בלילה וגם עם מסך כבוי. אפשר להגביל ללילה בלבד.",
+    "גיבוי ענן כמקור: אם בטלפון דולק גיבוי תמונות ל-OneDrive/"
+    "Google Photos/Dropbox, חבר את החשבון במסך הענן — הגלריה "
+    "סורקת את הענן גם כשהטלפון כבוי לגמרי. Google Photos: "
+    "ה-API לא רואה ספרייה קיימת, לכן Takeout; OneDrive/Dropbox "
+    "עובדים ישירות.",
+    "Keep-awake באישורך: במסך הטלפונים אפשר להדליק 'השאר מסך ער "
+    "בזמן סריקה'. אז בזמן סריקה בלבד מופעל svc power stayon "
+    "(מסך ער כשהטלפון מחובר לחשמל/USB), זמן כיבוי המסך מוארך "
+    "זמנית, ונשלח wakeup תקופתי; בסוף הכול מוחזר למצב הקודם.",
+    "אפליקציית ליווי בטלפון לא נדרשת לדרך הזו. היא תידרש רק "
+    "אם רוצים העברה גם בלי מחשב דולק ובלי גיבוי ענן, או אחרי "
+    "הפעלה מחדש בלי פתיחה ראשונה — אז צריך התקנה + הרשאות "
+    "תמונות/התראות/סוללה בטלפון. לא נבנתה בגרסה זו.",
     "Wi-Fi ADB (אנדרואיד 11+): אפשרויות מפתחים → Wireless "
     "debugging → Pair device with pairing code. הזן כאן את "
     "כתובת הצימוד (IP:port) + קוד הצימוד, ואת כתובת החיבור "
@@ -592,12 +616,30 @@ def _phones_state_uncached(adb="adb", force_search=False):
                             encoding="utf-8")
         except OSError:
             pass
+    for dev in devices:
+        if dev["ready"]:
+            try:
+                dev.update(phone_power_state(dev["serial"], adb=adb))
+            except Exception:
+                dev.update({"screen_on": None, "locked": None,
+                            "charging": None, "battery_level": None,
+                            "lock_label": "מצב מסך לא ידוע",
+                            "lock_action": ""})
+            if dev.get("locked"):
+                dev["action"] = (
+                    "🔐 המסך נעול, אבל אחרי אישור ראשון הסריקה "
+                    "עובדת ברקע גם ככה. רק אם הטלפון הופעל מחדש "
+                    "ועדיין לא נפתח פעם אחת צריך לפתוח נעילה. "
+                    + dev["action"])
     ready = [d for d in devices if d["ready"]]
     if not status["found"]:
         summary = ("לא נמצא ADB בכל המחשב — אפשר להתקין בלחיצה "
                    "אחת למטה (רק באישורך), ואז לחבר טלפון.")
     elif ready:
+        locked_n = sum(1 for d in ready if d.get("locked"))
         summary = (f"{len(ready)} טלפון/ים מוכנים לסריקה"
+                   + (f" ({locked_n} עם מסך נעול — פתח נעילה "
+                      " — סריקת רקע עדיין אפשרית)" if locked_n else "")
                    + (f", ועוד {len(devices) - len(ready)} "
                       "מחכים לאישור/חיבור" if len(devices) > len(ready)
                       else "") + ".")
@@ -672,6 +714,281 @@ def _adb(serial, args, adb="adb", timeout=120):
         raise FileNotFoundError(ADB_MISSING_HE)
     cmd = [exe] + (["-s", serial] if serial else []) + args
     return run_hidden(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+# ------------------------------------------------- screen lock 2.3.0
+# A locked phone can make ADB inventory return 0 / hang. We never
+# bypass PIN/biometrics: we detect lock/screen/charging, tell the
+# user clearly, wait and auto-resume when unlocked. Keep-awake is
+# opt-in only and always restored after the scan.
+def parse_phone_power(power="", window="", battery="",
+                      stay_on="", screen_timeout=""):
+    """Pure parser for dumpsys power/window/battery (testable)."""
+    text = "\n".join(str(x or "") for x in (power, window, battery))
+    wake = re.search(r"mWakefulness=(\w+)", text)
+    display = re.search(r"Display Power:\s*state=(\w+)", text)
+    screen_on = None
+    if display:
+        screen_on = display.group(1).upper() == "ON"
+    elif wake:
+        screen_on = wake.group(1).lower() in ("awake", "dreaming")
+    locked = None
+    for pat in (r"mShowingLockscreen=(true|false)",
+                r"mDreamingLockscreen=(true|false)",
+                r"isStatusBarKeyguard=(true|false)",
+                r"isKeyguardShowing=(true|false)",
+                r"keyguardShowing=(true|false)"):
+        m = re.search(pat, text, re.I)
+        if m:
+            locked = m.group(1).lower() == "true"
+            if locked:
+                break
+    if locked is None and re.search(
+            r"mCurrentFocus=.*(?:Keyguard|LockScreen)", text):
+        locked = True
+    charging = None
+    powered = re.findall(r"(?:AC|USB|Wireless|Dock) powered:\s*"
+                         r"(true|false)", text, re.I)
+    if powered:
+        charging = any(v.lower() == "true" for v in powered)
+    level_m = re.search(r"^\s*level:\s*(\d+)", text, re.M)
+    level = int(level_m.group(1)) if level_m else None
+    def _int_or_none(v):
+        try:
+            return int(str(v).strip())
+        except Exception:
+            return None
+    if locked:
+        label = "🔐 מסך נעול"
+        action = ("פתח את נעילת המסך בטלפון (PIN/טביעת אצבע/פנים). "
+                  "הסריקה מחכה וממשיכה לבד כשנפתח — לא צריך "
+                  "להתחיל מחדש.")
+    elif locked is False:
+        label = "🔓 מסך פתוח" + ("" if screen_on else " (כבוי)")
+        action = ""
+    else:
+        label = "מצב מסך לא ידוע"
+        action = ""
+    return {"screen_on": screen_on, "locked": locked,
+            "charging": charging, "battery_level": level,
+            "stay_on_while_plugged_in": _int_or_none(stay_on),
+            "screen_off_timeout": _int_or_none(screen_timeout),
+            "lock_label": label, "lock_action": action}
+
+
+def phone_power_state(serial, adb="adb"):
+    """Screen on/off, locked, charging, battery for one phone."""
+    cmd = ("dumpsys power; echo __PS_WINDOW__; "
+           "dumpsys window policy; echo __PS_BATTERY__; "
+           "dumpsys battery; echo __PS_SETTINGS__; "
+           "settings get global stay_on_while_plugged_in; "
+           "settings get system screen_off_timeout")
+    r = _adb(serial, ["shell", cmd], adb=adb, timeout=30)
+    out = r.stdout or ""
+    parts = out.split("__PS_WINDOW__")
+    power = parts[0] if parts else ""
+    rest = parts[1] if len(parts) > 1 else ""
+    parts = rest.split("__PS_BATTERY__")
+    window = parts[0] if parts else ""
+    rest = parts[1] if len(parts) > 1 else ""
+    parts = rest.split("__PS_SETTINGS__")
+    battery = parts[0] if parts else ""
+    settings = (parts[1] if len(parts) > 1 else "").strip().splitlines()
+    return parse_phone_power(
+        power, window, battery,
+        stay_on=settings[0] if settings else "",
+        screen_timeout=settings[1] if len(settings) > 1 else "")
+
+
+def wait_for_phone_unlock(serial, adb="adb", timeout_sec=600,
+                          poll_sec=5, log=print, should_cancel=None,
+                          sleep=None, power_fn=None):
+    """Wait (auto-resume) until unlocked. Unknown lock = proceed.
+
+    Returns (ok, power_state). Never tries to bypass the lock;
+    wakeup only turns the lock screen on so the user can unlock.
+    """
+    import time as _time
+    sleep = sleep or _time.sleep
+    power_fn = power_fn or (lambda: phone_power_state(serial, adb=adb))
+    deadline = _time.time() + max(0, timeout_sec)
+    announced = False
+    while True:
+        try:
+            power = power_fn()
+        except Exception:
+            return True, {"locked": None}
+        if not power.get("locked"):
+            if announced:
+                log("🔓 הטלפון נפתח — ממשיך את הסריקה לבד.")
+            return True, power
+        if should_cancel and should_cancel():
+            return False, power
+        if _time.time() >= deadline:
+            log("🔐 הטלפון עדיין נעול אחרי המתנה — הסריקה של "
+                "הטלפון הזה דולגה. פתח נעילה וסרוק שוב; "
+                "התמונות שכבר בגלריה לא נגעו.")
+            return False, power
+        if not announced:
+            log("🔐 מסך הטלפון נעול. פתח את נעילת המסך בטלפון — "
+                "אני מחכה כאן וממשיך לבד כשנפתח (עד 10 דקות). "
+                "לא עוקף PIN/טביעת אצבע.")
+            announced = True
+            try:
+                _adb(serial, ["shell", "input", "keyevent", "224"],
+                     adb=adb, timeout=15)
+            except Exception:
+                pass
+        sleep(poll_sec)
+
+
+class PhoneKeepAwake:
+    """Opt-in keep-awake during a scan, restored afterwards.
+
+    svc power stayon (screen stays on while plugged in) + temporary
+    long screen_off_timeout + periodic KEYCODE_WAKEUP (a shell
+    wake-lock substitute; Android has no plain shell wake lock).
+    Previous stay_on/timeout values are restored on exit, also on
+    error. Does not unlock the phone.
+    """
+
+    def __init__(self, serial, adb="adb", enabled=False, log=print,
+                 wake_interval=45):
+        self.serial, self.adb = serial, adb
+        self.enabled, self.log = bool(enabled), log
+        self.wake_interval = wake_interval
+        self._stop = None
+        self._thread = None
+        self._prev_stay_on = None
+        self._prev_timeout = None
+
+    def _shell(self, *args):
+        try:
+            return _adb(self.serial, ["shell", *args],
+                        adb=self.adb, timeout=30)
+        except Exception:
+            return None
+
+    def __enter__(self):
+        if not self.enabled:
+            return self
+        try:
+            power = phone_power_state(self.serial, adb=self.adb)
+            self._prev_stay_on = power.get("stay_on_while_plugged_in")
+            self._prev_timeout = power.get("screen_off_timeout")
+        except Exception:
+            pass
+        self._shell("input", "keyevent", "224")  # WAKEUP
+        self._shell("svc", "power", "stayon", "true")
+        self._shell("settings", "put", "system",
+                    "screen_off_timeout", "2147483647")
+        self.log("☀️ Keep-awake פעיל באישורך בזמן הסריקה "
+                 "(svc power stayon + wakeup תקופתי). "
+                 "בסוף הסריקה הכול מוחזר למצב הקודם.")
+        import threading as _threading
+        self._stop = _threading.Event()
+        def _wake_loop():
+            while not self._stop.wait(self.wake_interval):
+                self._shell("input", "keyevent", "224")
+        self._thread = _threading.Thread(target=_wake_loop,
+                                         daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        if not self.enabled:
+            return False
+        if self._stop:
+            self._stop.set()
+        # Restore stay_on_while_plugged_in bits: 1=AC 2=USB 4=wireless
+        prev = self._prev_stay_on
+        if prev:
+            modes = [name for bit, name in
+                     ((1, "ac"), (2, "usb"), (4, "wireless"))
+                     if prev & bit]
+            self._shell("svc", "power", "stayon",
+                        modes[0] if len(modes) == 1 else "true")
+            if len(modes) > 1:
+                self._shell("settings", "put", "global",
+                            "stay_on_while_plugged_in", str(prev))
+        else:
+            self._shell("svc", "power", "stayon", "false")
+        if self._prev_timeout:
+            self._shell("settings", "put", "system",
+                        "screen_off_timeout",
+                        str(self._prev_timeout))
+        self.log("🌙 Keep-awake כובה והוחזר למצב הקודם.")
+        return False
+
+
+def parse_adb_mdns(output):
+    """Parse `adb mdns services` -> [{name,address}] connectable."""
+    out = []
+    for line in str(output or "").splitlines():
+        line = line.strip()
+        if "_adb-tls-connect._tcp" not in line:
+            continue
+        parts = line.split()
+        address = parts[-1] if parts else ""
+        if _valid_host_port(address):
+            out.append({"name": parts[0], "address": address})
+    return out
+
+
+def adb_mdns_connect(adb="adb", log=print):
+    """Auto-connect paired Wi-Fi ADB phones seen on the home LAN.
+
+    Pairing is one-time in the phone; after that the connect port
+    changes, so mDNS rediscovery is how background Wi-Fi ADB keeps
+    working without the user typing IP:port again. Screen can be
+    off; Wireless debugging must stay on in the phone.
+    """
+    exe = find_adb(adb)
+    if not exe:
+        return {"connected": [], "error": ADB_MISSING_HE}
+    try:
+        proc = run_hidden([exe, "mdns", "services"],
+                          capture_output=True, text=True, timeout=30)
+    except Exception as e:
+        return {"connected": [], "error": str(e)}
+    connected = []
+    for svc in parse_adb_mdns(proc.stdout):
+        try:
+            r = run_hidden([exe, "connect", svc["address"]],
+                           capture_output=True, text=True, timeout=30)
+            out = ((r.stdout or "") + (r.stderr or "")).lower()
+            if "connected" in out:
+                connected.append(svc["address"])
+                log(f"📶 טלפון Wi-Fi ADB נמצא בבית וחובר לבד: "
+                    f"{svc['address']}")
+        except Exception:
+            continue
+    return {"connected": connected, "error": ""}
+
+
+def background_sync_decision(dev, hour=None, night_only=False,
+                             last_run=0, now=0, cooldown_sec=4 * 3600,
+                             newly_seen=False):
+    """Pure decision: auto-transfer this phone now? (2.3.0)
+
+    Background means screen off/locked is fine (authorized ADB).
+    Triggers: charging, or Wi-Fi ADB (= at home on the same LAN).
+    night_only limits to 22:00-07:00. Cooldown per phone unless it
+    just appeared (plugged in / came home).
+    """
+    if not dev.get("ready"):
+        return False, "לא מוכן ב-ADB"
+    charging = bool(dev.get("charging"))
+    wifi = dev.get("connection") == "Wi-Fi"
+    if not (charging or wifi):
+        return False, "לא בטעינה ולא ב-Wi-Fi בבית"
+    if night_only and hour is not None and not (hour >= 22 or hour < 7):
+        return False, "מוגבל ללילה בלבד"
+    if not newly_seen and now and last_run and \
+            now - last_run < cooldown_sec:
+        return False, "כבר סונכרן לאחרונה"
+    why = "בטעינה" if charging else "בבית ב-Wi-Fi"
+    return True, why
 
 
 def adb_phone_inventory(serial, adb="adb", full=True, include_videos=False,
@@ -809,7 +1126,9 @@ def adb_pull_all(serial, dest: Path, adb="adb", full=True,
     caller marks them missing in the index via the inventory.
     """
     dest = Path(dest)
-    base = dest / serial
+    safe_serial = "".join(c if c.isalnum() or c in "._-" else "_"
+                          for c in serial)
+    base = dest / safe_serial
     remote_paths = adb_phone_inventory(serial, adb=adb, full=full,
                                        include_videos=include_videos, log=log)
     meta = adb_phone_metadata(serial, remote_paths, adb=adb)

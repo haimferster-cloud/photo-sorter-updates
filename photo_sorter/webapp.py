@@ -233,6 +233,10 @@ class Gallery:
         self.on_shutdown = None      # set by run_web (no console needed)
         self.on_restart = None       # set by run_web (update restart)
         Index(self.db_path)          # create schema up-front
+        self._bg_seen = set()        # serials seen charging/wifi
+        self._bg_last_mdns = 0.0
+        threading.Thread(target=self._phone_background_watcher,
+                         daemon=True).start()
 
     # ------------------------------------------------------------ data
     def _index(self):
@@ -710,7 +714,78 @@ class Gallery:
 
     def phones_state(self, force_search=False):
         from .sources import phones_state
-        return phones_state(force_search=force_search)
+        state = phones_state(force_search=force_search)
+        settings = load_settings(self.db_path)
+        state["settings"] = {
+            k: settings[k] for k in
+            ("phone_keep_awake", "phone_background_sync",
+             "phone_background_night_only")}
+        state["background_last"] = settings["phone_background_last"]
+        return state
+
+    def phone_mdns_connect(self):
+        from .sources import adb_mdns_connect
+        result = adb_mdns_connect(log=lambda *_: None)
+        state = self.phones_state(force_search=True)
+        state["mdns"] = result
+        return state
+
+    def _phone_background_watcher(self):
+        """2.3.0 background sync: screen off/locked is fine.
+
+        Every minute, only if the user turned it on: rediscover
+        paired Wi-Fi ADB phones at home (mDNS), and when a ready
+        phone is charging and/or on Wi-Fi, pull only new/changed
+        photos incrementally. No keep-awake unless separately on.
+        """
+        while True:
+            time.sleep(60)
+            try:
+                settings = load_settings(self.db_path)
+                if not settings["phone_background_sync"]:
+                    continue
+                if any(j.status == "running"
+                       for j in self.jobs.values()):
+                    continue
+                from .sources import (adb_mdns_connect,
+                                      background_sync_decision,
+                                      phones_state)
+                if time.time() - self._bg_last_mdns > 300:
+                    self._bg_last_mdns = time.time()
+                    adb_mdns_connect(log=lambda *_: None)
+                phones = phones_state()
+                hour = time.localtime().tm_hour
+                last = dict(settings["phone_background_last"])
+                seen_now = set()
+                for dev in phones["devices"]:
+                    if not dev["ready"]:
+                        continue
+                    trigger = bool(dev.get("charging")) or \
+                        dev.get("connection") == "Wi-Fi"
+                    if trigger:
+                        seen_now.add(dev["serial"])
+                    newly = trigger and \
+                        dev["serial"] not in self._bg_seen
+                    ok, _why = background_sync_decision(
+                        dev, hour=hour,
+                        night_only=settings[
+                            "phone_background_night_only"],
+                        last_run=float(last.get(dev["serial"]) or 0),
+                        now=time.time(), newly_seen=newly)
+                    if not ok:
+                        continue
+                    result = self.start_job("phone", {
+                        "serial": dev["serial"],
+                        "background_sync": True,
+                        "keep_awake": settings["phone_keep_awake"]})
+                    if result.get("job"):
+                        last[dev["serial"]] = time.time()
+                        save_settings(self.db_path, {
+                            "phone_background_last": last})
+                    break  # one phone at a time; next minute next
+                self._bg_seen = seen_now
+            except Exception:
+                continue
 
     def phone_connect_wifi(self, address, pair_address="",
                            pair_code=""):
@@ -994,8 +1069,10 @@ class Gallery:
                               f"{dev['action']}",
                     "action": "connect_phone"})
             if ready:
-                from .sources import (adb_phone_inventory,
-                                      adb_phone_metadata)
+                from .sources import (PhoneKeepAwake,
+                                      adb_phone_inventory,
+                                      adb_phone_metadata,
+                                      wait_for_phone_unlock)
                 for dev in ready:
                     serial = dev["serial"]
                     label = f"📱 {dev['label']}"
@@ -1004,11 +1081,34 @@ class Gallery:
                             phase="שלב 1: מאתר תמונות בטלפון "
                                   "(רשימה בלבד)",
                             source=label, total=None)
-                        remote = adb_phone_inventory(
-                            serial,
-                            include_videos=bool(
-                                options.get("videos")),
-                            log=job.say)
+                        keep_awake = bool(options.get("keep_awake")) or \
+                            load_settings(self.db_path)[
+                                "phone_keep_awake"]
+                        if dev.get("locked"):
+                            job.say(f"{label}: המסך נעול — מנסה "
+                                    "סריקת רקע בלי לפתוח מסך "
+                                    "(ADB מורשה).")
+                        with PhoneKeepAwake(serial,
+                                            enabled=keep_awake,
+                                            log=job.say):
+                            remote = adb_phone_inventory(
+                                serial,
+                                include_videos=bool(
+                                    options.get("videos")),
+                                log=job.say)
+                            if not remote and dev.get("locked"):
+                                # Before first unlock after reboot
+                                # (or OEM block): wait + auto-resume.
+                                ok, _power = wait_for_phone_unlock(
+                                    serial, log=job.say,
+                                    should_cancel=lambda:
+                                        job.cancelled)
+                                if ok:
+                                    remote = adb_phone_inventory(
+                                        serial,
+                                        include_videos=bool(
+                                            options.get("videos")),
+                                        log=job.say)
                         meta = adb_phone_metadata(serial, remote)
                         # Wi-Fi serials contain ':' -- invalid in a
                         # Windows folder name; sanitize the mirror
@@ -1034,12 +1134,13 @@ class Gallery:
                                 "label": f"{label} ({serial})",
                                 "action": "connect_phone",
                                 "reason": "הטלפון מחובר ומוכן, אבל "
-                                          "האיתור החזיר 0 תמונות. "
-                                          "פתח את מסך הטלפון, ודא "
-                                          "שהוא לא נעול, אשר USB "
-                                          "debugging אם נשאלת, ואז "
-                                          "לחץ אתר שוב. התמונות "
-                                          "שכבר בגלריה לא נגעו."})
+                                          "האיתור החזיר 0 תמונות גם "
+                                          "בסריקת רקע. אם הטלפון "
+                                          "הופעל מחדש, פתח נעילה "
+                                          "פעם אחת; אשר USB debugging "
+                                          "אם נשאלת, ואז לחץ אתר "
+                                          "שוב. התמונות שכבר בגלריה "
+                                          "לא נגעו."})
                     except Exception as e:
                         reason = (f"{label} דולג בסריקה הזו: {e}. "
                                   "שאר המקורות ממשיכים כרגיל.")
@@ -1917,7 +2018,9 @@ class Gallery:
             elif kind == "phone":
                 # All ready phones (or options.serial = one), each
                 # scanned as its own adb:<serial> source.
-                from .sources import adb_pull_all, phones_state
+                from .sources import (PhoneKeepAwake, adb_pull_all,
+                                      phones_state,
+                                      wait_for_phone_unlock)
                 phones = phones_state()
                 wanted = str(options.get("serial") or "")
                 ready = [d for d in phones["devices"] if d["ready"]
@@ -1938,13 +2041,35 @@ class Gallery:
                     job.set_progress(phase="בודק שינויים בטלפון",
                                      source=label, done=0,
                                      total=None)
+                    if options.get("background_sync"):
+                        job.say(f"🌙 סנכרון רקע אוטומטי: {label} "
+                                "בטעינה/בבית — המסך יכול להישאר "
+                                "כבוי/נעול, מושך רק חדשות/שונות.")
+                    keep_awake = bool(options.get("keep_awake")) or \
+                        load_settings(self.db_path)[
+                            "phone_keep_awake"]
                     pull_stats = {}
-                    paths, remote_map = adb_pull_all(
-                        serial, dest, log=job.say,
-                        include_videos=bool(options.get("videos")),
-                        stats_out=pull_stats,
-                        progress=listed("בודק שינויים בטלפון",
-                                        label))
+                    with PhoneKeepAwake(serial, enabled=keep_awake,
+                                        log=job.say):
+                        paths, remote_map = adb_pull_all(
+                            serial, dest, log=job.say,
+                            include_videos=bool(
+                                options.get("videos")),
+                            stats_out=pull_stats,
+                            progress=listed("בודק שינויים בטלפון",
+                                            label))
+                        if not paths and dev.get("locked"):
+                            ok, _power = wait_for_phone_unlock(
+                                serial, log=job.say,
+                                should_cancel=lambda: job.cancelled)
+                            if ok:
+                                paths, remote_map = adb_pull_all(
+                                    serial, dest, log=job.say,
+                                    include_videos=bool(
+                                        options.get("videos")),
+                                    stats_out=pull_stats,
+                                    progress=listed(
+                                        "בודק שינויים בטלפון", label))
                     stats = {}
                     photos = scan_files(
                         paths, source=f"adb:{serial}",
@@ -2392,10 +2517,21 @@ def make_handler(gallery: Gallery):
                     return self._send(200, {"ok": True,
                                             "bye": "להתראות, חיים המלך 👑"})
                 if parsed.path == "/api/settings":
+                    updates = {}
+                    for key in ("allow_extension_control",
+                                "phone_keep_awake",
+                                "phone_background_sync",
+                                "phone_background_night_only"):
+                        if key in body:
+                            updates[key] = bool(body[key])
                     return self._send(200, save_settings(
-                        gallery.db_path,
-                        {"allow_extension_control":
-                         bool(body.get("allow_extension_control"))}))
+                        gallery.db_path, updates))
+                if parsed.path == "/api/phones/mdns-connect":
+                    if not body.get("confirm"):
+                        return self._send(400, {
+                            "error": "חסר אישור חיפוש Wi-Fi ADB"})
+                    return self._send(
+                        200, gallery.phone_mdns_connect())
                 if parsed.path == "/api/open-in-chrome":
                     if not load_settings(gallery.db_path)[
                             "allow_extension_control"]:
@@ -2457,7 +2593,14 @@ def load_settings(db_path):
             bool(data.get("allow_extension_control")),
             "engines_enabled": data.get("engines_enabled") or {},
             "cloud_prompt_snoozed_until":
-                data.get("cloud_prompt_snoozed_until") or 0}
+                data.get("cloud_prompt_snoozed_until") or 0,
+            "phone_keep_awake": bool(data.get("phone_keep_awake")),
+            "phone_background_sync":
+                bool(data.get("phone_background_sync")),
+            "phone_background_night_only":
+                bool(data.get("phone_background_night_only")),
+            "phone_background_last":
+                data.get("phone_background_last") or {}}
 
 def save_settings(db_path, settings):
     p=_settings_path(db_path); p.parent.mkdir(parents=True,exist_ok=True)
