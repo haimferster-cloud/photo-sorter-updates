@@ -39,8 +39,12 @@ APP_ROOT = Path(__file__).resolve().parent.parent
 HOME = Path.home() / ".photo_sorter"
 CONFIG_PATH = HOME / "update.json"
 # Fixed update channel (GitHub) — no link to paste.
-DEFAULT_UPDATE_URL = ("https://raw.githubusercontent.com/"
-                      "haimferster-cloud/photo-sorter-updates/main/version.json")
+# GitHub API contents endpoint (raw media type) instead of
+# raw.githubusercontent.com: the raw CDN can serve a stale
+# version.json for minutes after a push, hiding new versions.
+DEFAULT_UPDATE_URL = ("https://api.github.com/repos/"
+                      "haimferster-cloud/photo-sorter-updates/"
+                      "contents/version.json?ref=main")
 
 # Only these paths inside an update ZIP may replace installed files.
 ALLOWED_PREFIXES = ("photo_sorter/",)
@@ -107,7 +111,8 @@ def _read_bytes(source: str) -> bytes:
         req = urllib.request.Request(
             busted, headers={"User-Agent": "photo-sorter-updater",
                              "Cache-Control": "no-cache",
-                             "Pragma": "no-cache"})
+                             "Pragma": "no-cache",
+                             "Accept": "application/vnd.github.raw+json"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             return resp.read()
     path = Path(source[7:] if source.startswith("file://") else source)
