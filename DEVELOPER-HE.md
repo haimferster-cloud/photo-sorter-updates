@@ -393,3 +393,19 @@ placeholder ב-`stat`. שום קובץ ענן לא נפתח לצורך סיוו�
   מדולג. קטגוריות דינמיות ב-state מציגות תגי מנוע עם ספירה.
 - מנוע חסר/מודל לא במטמון בלי אישור הורדה = דילוג עם לוג,
   לא קריסה ולא הורדה שקטה.
+
+## 1.9.1 — ADB אופציונלי, כרטיס ענן, הסבר ספירה
+- `sources.find_adb()` מחפש ADB בהתקנת הגלריה
+  (`~/.photo_sorter/platform-tools`), ב-PATH וב-Android SDK;
+  `PHOTO_SORTER_ADB` סמכותי לבדיקות. `install_platform_tools`
+  מוריד רק באישור מפורש (`POST /api/adb/install` + confirm,
+  משימת `adb-install`) מהכתובת הרשמית של Google.
+- ADB/טלפון חסר = מקור `unavailable` עם `action=install_adb`
+  באיתור, ודילוג נקי במשימת טלפון. לעולם לא `WinError` גולמי
+  למשתמש ולא עצירת שאר המקורות.
+- `photo_dict.cloud_only/preview_kind/preview_label`: placeholder,
+  מסונכרנת פעילה, או עותק ענן בלי קובץ מקומי => בלי thumb/image,
+  כרטיס ☁️ בגריד ובלייטבוקס. לא לפתוח קובץ ענן לתצוגה.
+- ספירה: `state.missing_count/count_explanation`; אישור מחזיר
+  `missing_names/missing_explanation`. `approve_plan` מסמן
+  נעלמות רק למקורות שפורטו באיתור — מקור שדולג לא מוריד ספירה.

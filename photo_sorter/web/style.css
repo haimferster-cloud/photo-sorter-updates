@@ -510,3 +510,16 @@ input[type="checkbox"]{width:19px;height:19px;accent-color:var(--accent1);flex:n
 .engine-icon{font-size:24px}
 .engine-status{margin-inline-start:auto;opacity:.85;font-size:13px}
 .engine-install{margin-top:8px}
+
+/* 1.9.1 cloud card + adb install + count note */
+.cloud-card{width:100%;height:100%;min-height:150px;display:flex;flex-direction:column;
+  align-items:center;justify-content:center;gap:6px;text-align:center;padding:18px;
+  background:linear-gradient(150deg,rgba(14,165,233,.28),rgba(37,99,235,.32));
+  color:var(--text)}
+.cloud-icon{font-size:52px;line-height:1}
+.cloud-title{font-weight:850;font-size:18px}
+.cloud-sub{color:var(--muted);font-size:13px;line-height:1.55;max-width:300px}
+.lb-cloud{min-width:min(520px,86vw);min-height:320px;border-radius:18px}
+.adb-install-btn{margin-top:9px}
+.unavailable-source{line-height:1.6}
+.count-note{cursor:help;color:var(--muted)}

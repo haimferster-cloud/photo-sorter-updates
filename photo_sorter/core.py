@@ -962,10 +962,16 @@ def semantic_search(photos, embeddings, query_vector, top=100, min_score=0.18):
 
 # ---------------------------------------------------------------- ADB
 def adb_devices(adb="adb"):
+    """([], clear Hebrew reason) when ADB/phone is unavailable.
+    Missing ADB must never crash or stop a scan (1.9.1)."""
+    from .sources import ADB_MISSING_HE, find_adb
+    exe = find_adb(adb)
+    if not exe:
+        return [], ADB_MISSING_HE
     try:
-        out = subprocess.run([adb, "devices"], capture_output=True, text=True, timeout=30)
-    except Exception as e:
-        return [], f"ADB לא נמצא: {e}"
+        out = subprocess.run([exe, "devices"], capture_output=True, text=True, timeout=30)
+    except Exception:
+        return [], ADB_MISSING_HE
     devices = []
     for line in out.stdout.splitlines()[1:]:
         parts = line.split()
@@ -981,7 +987,12 @@ def adb_pull(serial, remote_dirs, dest: Path, adb="adb"):
     for remote in remote_dirs:
         target = dest / serial / remote.strip("/").replace("/", "_")
         target.mkdir(parents=True, exist_ok=True)
-        cmd = [adb, "-s", serial, "pull", "-a", remote, str(target)]
+        from .sources import find_adb
+        exe = find_adb(adb)
+        if not exe:
+            from .sources import ADB_MISSING_HE
+            return [], [ADB_MISSING_HE]
+        cmd = [exe, "-s", serial, "pull", "-a", remote, str(target)]
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
             log.append(f"{remote}: {(r.stdout or r.stderr).strip().splitlines()[-1] if (r.stdout or r.stderr).strip() else 'ok'}")
@@ -1001,8 +1012,15 @@ def adb_delete(serial, remote_paths, adb="adb", approved=False):
         if "'" in rp:
             log.append(f"דולג (נתיב בעייתי): {rp}")
             continue
-        r = subprocess.run([adb, "-s", serial, "shell", f"rm -f '{rp}'"],
-                           capture_output=True, text=True, timeout=60)
+        from .sources import ADB_MISSING_HE, find_adb
+        exe = find_adb(adb)
+        if not exe:
+            return [ADB_MISSING_HE]
+        try:
+            r = subprocess.run([exe, "-s", serial, "shell", f"rm -f '{rp}'"],
+                               capture_output=True, text=True, timeout=60)
+        except Exception:
+            return [ADB_MISSING_HE]
         log.append(f"{rp}: {'נמחק' if r.returncode == 0 else r.stderr.strip()}")
     return log
 

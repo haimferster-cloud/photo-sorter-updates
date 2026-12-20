@@ -10,7 +10,9 @@ Cloud/Gallery, Dropbox, WhatsApp backup...).
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from .core import IMAGE_EXTS, VIDEO_EXTS
@@ -51,8 +53,107 @@ SKIP_PHONE_PARTS = ("/cache/", "/.thumbnails/", "/Android/data/",
                     "/Android/obb/", "/.trash", "/.trashed")
 
 
+def adb_install_dir() -> Path:
+    return Path.home() / ".photo_sorter" / "platform-tools"
+
+
+def find_adb(adb="adb"):
+    """Locate adb without assuming PATH. Returns path or None.
+
+    PHOTO_SORTER_ADB, when set, is authoritative (tests / power users).
+    Searches our one-click install, PATH, and common Android SDK spots.
+    Metadata only; never downloads anything."""
+    if adb and adb != "adb":
+        return adb if Path(adb).exists() or shutil.which(adb) else None
+    override = os.environ.get("PHOTO_SORTER_ADB")
+    exe = "adb.exe" if sys.platform.startswith("win") else "adb"
+    if override:
+        p = Path(override).expanduser()
+        if p.is_dir():
+            p = p / exe
+        return str(p) if p.exists() else None
+    cands = [adb_install_dir() / exe]
+    found = shutil.which("adb")
+    if found:
+        cands.append(Path(found))
+    home = Path.home()
+    for base in (os.environ.get("LOCALAPPDATA"), os.environ.get("ProgramFiles"),
+                 os.environ.get("ProgramFiles(x86)")):
+        if base:
+            cands += [Path(base) / "Android/Sdk/platform-tools" / exe,
+                      Path(base) / "Android/android-sdk/platform-tools" / exe]
+    cands += [home / "Android/Sdk/platform-tools" / exe,
+              home / "AppData/Local/Android/Sdk/platform-tools" / exe,
+              home / "Library/Android/sdk/platform-tools" / exe]
+    for c in cands:
+        try:
+            if c.exists():
+                return str(c)
+        except OSError:
+            continue
+    return None
+
+
+ADB_MISSING_HE = ("ADB לא מותקן במחשב, אז הטלפון דולג בסריקה הזו. "
+                  "שאר המקורות ממשיכים כרגיל. אפשר להתקין ADB "
+                  "(platform-tools של Google) בלחיצה אחת מהגלריה, "
+                  "ואז לחבר את הטלפון ב-USB עם USB debugging.")
+
+
+def install_platform_tools(log=print):
+    """One-click official Google platform-tools install (user-approved
+    only; caller enforces confirm). Extracts to ~/.photo_sorter/
+    platform-tools. Returns adb path. Raises ValueError in Hebrew."""
+    import io
+    import urllib.request
+    import zipfile
+    existing = find_adb()
+    if existing:
+        return existing
+    if sys.platform.startswith("win"):
+        name = "platform-tools-latest-windows.zip"
+    elif sys.platform == "darwin":
+        name = "platform-tools-latest-darwin.zip"
+    else:
+        name = "platform-tools-latest-linux.zip"
+    url = f"https://dl.google.com/android/repository/{name}"
+    log(f"מוריד platform-tools רשמי מ-Google: {url}")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "photo-sorter"})
+        with urllib.request.urlopen(req, timeout=300) as r:
+            data = r.read()
+    except Exception as e:
+        raise ValueError(f"הורדת ADB נכשלה: {e}. בדוק אינטרנט ונסה שוב.")
+    dest_root = Path.home() / ".photo_sorter"
+    dest_root.mkdir(parents=True, exist_ok=True)
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            for info in z.infolist():
+                target = (dest_root / info.filename).resolve()
+                if not str(target).startswith(str(dest_root.resolve())):
+                    raise ValueError("קובץ התקנת ADB לא בטוח — בוטל")
+            z.extractall(dest_root)
+    except ValueError:
+        raise
+    except Exception as e:
+        raise ValueError(f"חילוץ ADB נכשל: {e}")
+    adb = find_adb()
+    if not adb:
+        raise ValueError("ADB הורד אבל adb לא נמצא אחרי החילוץ")
+    if not sys.platform.startswith("win"):
+        try:
+            os.chmod(adb, 0o755)
+        except OSError:
+            pass
+    log(f"ADB הותקן: {adb}")
+    return adb
+
+
 def _adb(serial, args, adb="adb", timeout=120):
-    cmd = [adb] + (["-s", serial] if serial else []) + args
+    exe = find_adb(adb)
+    if not exe:
+        raise FileNotFoundError(ADB_MISSING_HE)
+    cmd = [exe] + (["-s", serial] if serial else []) + args
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
 

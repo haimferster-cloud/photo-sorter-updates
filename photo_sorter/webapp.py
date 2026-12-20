@@ -243,6 +243,30 @@ class Gallery:
                       "app": ""}
         else:
             origin = classify_path(p.path)
+        from .core import is_cloud_placeholder
+        from .origin import is_active_synced_path
+        local_path = Path(p.path)
+        try:
+            local_exists = local_path.exists()
+        except OSError:
+            local_exists = False
+        try:
+            placeholder = bool(local_exists and is_cloud_placeholder(local_path))
+        except Exception:
+            placeholder = False
+        try:
+            active_synced = bool(is_active_synced_path(local_path))
+        except Exception:
+            active_synced = False
+        cloud_only = bool(placeholder or active_synced or
+                          (p.cloud_id and not local_exists) or
+                          (synced and not local_exists) or
+                          (eff in ("onedrive", "google-drive", "dropbox",
+                                   "icloud", "samsung")
+                           and not local_exists))
+        preview_label = ("☁️ בענן בלבד — התמונה לא ירדה למחשב. "
+                         "כדי לראות אותה, אשר סריקת ענן דרך ה-API "
+                         "או פתח אותה בשירות הענן.") if cloud_only else ""
         sw_reason = software_reason(p)
         tags = [{"tag": t["tag"], "score": t.get("score", 0)}
                 for t in p.tags]
@@ -272,8 +296,13 @@ class Gallery:
             "remote_path": p.remote_path or "",
             "cloud_id": p.cloud_id or "",
             "dup_group": dup_group, "reason": reason,
-            "thumb": f"/api/thumb?path={quote(p.path)}&t={self.token}",
-            "image": f"/api/image?path={quote(p.path)}&t={self.token}",
+            "cloud_only": cloud_only,
+            "preview_kind": "cloud" if cloud_only else "image",
+            "preview_label": preview_label,
+            "thumb": ("" if cloud_only else
+                      f"/api/thumb?path={quote(p.path)}&t={self.token}"),
+            "image": ("" if cloud_only else
+                      f"/api/image?path={quote(p.path)}&t={self.token}"),
         }
 
     def state(self, q="", source="", category="", person="", view="all",
@@ -281,6 +310,7 @@ class Gallery:
         index = self._index()
         people = self._people()
         photos = index.all()
+        missing_count = index.count(include_missing=True) - len(photos)
         people_map = people.all_map()
 
         # Software/project images (SDK icons, .codex skills, site
@@ -358,6 +388,15 @@ class Gallery:
         page = result[offset:offset + limit]
         return {
             "total_index": len(photos),
+            "missing_count": missing_count,
+            "count_explanation": (
+                f"הספירה יכולה לרדת בלי ששום תמונה נמחקה: "
+                f"{missing_count:,} תמונות מסומנות כנעלמות מהמקור "
+                f"(הוסתרו, נשמרות בזיכרון, ויחזרו אם הקובץ יחזור). "
+                f"תמונות תוכנה מוסתרות בנפרד כברירת מחדל."
+                if missing_count else
+                "הספירה מציגה תמונות אישיות; תוכנה מוסתרת כברירת "
+                "מחדל, ונעלמות מהמקור מוסתרות בלי להימחק."),
             "total": total,
             "offset": offset,
             "has_more": offset + limit < total,
@@ -385,6 +424,7 @@ class Gallery:
                 "dup_copies": len(dup_paths),
                 "recommend": len(recs),
                 "sources": len(sources),
+                "missing": missing_count,
             },
         }
 
@@ -542,7 +582,8 @@ class Gallery:
     def sources_report(self):
         from . import computer
         from .sources import discover_all
-        devices, _ = adb_devices()
+        devices, adb_err = adb_devices()
+        from .sources import find_adb
         report = discover_all(serial=devices[0] if devices else "")
         roots, _, _, info = computer.pc_roots()
         from .origin import classify_folder
@@ -551,7 +592,8 @@ class Gallery:
         for folder in info["user_folders"]:
             if folder["exists"]:
                 folder["origin"] = classify_folder(folder["path"])
-        return {"devices": devices, "report": report,
+        return {"devices": devices, "adb_installed": bool(find_adb()),
+                "adb_error": adb_err, "report": report,
                 "drives": info["drives"],
                 "user_folders": info["user_folders"],
                 "roots": [str(r) for r in roots]}
@@ -691,28 +733,43 @@ class Gallery:
         if scope in ("all", "phone"):
             devices, err = adb_devices()
             if devices:
-                from .sources import (adb_phone_inventory,
-                                      adb_phone_metadata)
-                serial = devices[0]
-                job.set_progress(
-                    phase="שלב 1: מאתר תמונות בטלפון (רשימה בלבד)",
-                    source="📱 טלפון", total=None)
-                remote = adb_phone_inventory(
-                    serial, include_videos=bool(options.get("videos")),
-                    log=job.say)
-                meta = adb_phone_metadata(serial, remote)
-                dest = self.db_path.parent / "phone_mirror" / serial
-                for rp in remote:
-                    size, mtime = meta.get(rp, (0, 0))
-                    add(dest / rp.lstrip("/"), f"adb:{serial}",
-                        size, mtime, remote_path=rp)
-                job.say(f"טלפון: אותרו {len(remote):,} תמונות")
-            elif scope == "phone":
-                raise ValueError(err or "לא נמצא טלפון ב-ADB")
+                try:
+                    from .sources import (adb_phone_inventory,
+                                          adb_phone_metadata)
+                    serial = devices[0]
+                    job.set_progress(
+                        phase="שלב 1: מאתר תמונות בטלפון (רשימה בלבד)",
+                        source="📱 טלפון", total=None)
+                    remote = adb_phone_inventory(
+                        serial, include_videos=bool(options.get("videos")),
+                        log=job.say)
+                    meta = adb_phone_metadata(serial, remote)
+                    dest = self.db_path.parent / "phone_mirror" / serial
+                    for rp in remote:
+                        size, mtime = meta.get(rp, (0, 0))
+                        add(dest / rp.lstrip("/"), f"adb:{serial}",
+                            size, mtime, remote_path=rp)
+                    job.say(f"טלפון: אותרו {len(remote):,} תמונות")
+                except Exception as e:
+                    from .sources import ADB_MISSING_HE, find_adb
+                    reason = ADB_MISSING_HE if not find_adb() else (
+                        f"הטלפון דולג בסריקה הזו: {e}. "
+                        "שאר המקורות ממשיכים כרגיל.")
+                    job.say(f"⚠️ {reason}")
+                    unavailable.append({
+                        "source": "phone", "label": "📱 טלפון",
+                        "reason": reason,
+                        "action": "install_adb" if not find_adb() else ""})
             else:
-                unavailable.append({"source": "phone",
-                                    "label": "📱 טלפון",
-                                    "reason": "לא מחובר טלפון ב-ADB"})
+                from .sources import find_adb
+                reason = err or ("לא מחובר טלפון ב-ADB. חבר USB, "
+                                 "הפעל USB debugging, ואשר את המחשב "
+                                 "בטלפון. שאר המקורות ממשיכים כרגיל.")
+                job.say(f"⚠️ {reason}")
+                unavailable.append({
+                    "source": "phone", "label": "📱 טלפון",
+                    "reason": reason,
+                    "action": "install_adb" if not find_adb() else ""})
         for scope_name, source_id, label in (
                 ("cloud_drive", "google-drive", "☁️ Google Drive"),
                 ("cloud_onedrive", "onedrive", "☁️ OneDrive")):
@@ -819,10 +876,13 @@ class Gallery:
             todo.append(it)
         # Approved complete sources: indexed files no longer listed
         # are missing (hidden, never deleted).
+        listed_sources = {x.get("id") for x in plan.get("sources", [])}
         missing = []
         for old in existing.values():
             if old.missing or old.effective_source() not in wanted:
                 continue
+            if old.effective_source() not in listed_sources:
+                continue  # skipped source cannot prove disappearance
             if os.path.normcase(os.path.abspath(old.path)) \
                     not in seen_paths:
                 missing.append(old.path)
@@ -833,7 +893,15 @@ class Gallery:
         counts = queue.counts()
         started = self.start_job("deep", options)
         return {"queued": len(todo), "unchanged": unchanged,
-                "missing": len(missing), "queue": counts,
+                "missing": len(missing),
+                "missing_names": [Path(x).name for x in missing[:20]],
+                "missing_explanation": (
+                    f"הספירה ירדה ב-{len(missing):,} כי התמונות האלה "
+                    f"לא נמצאו במקור שאושר ונסרק במלואו. הן לא נמחקו: "
+                    f"מוסתרות, נשמרות בזיכרון עם התגים, ויחזרו לבד "
+                    f"אם הקובץ יחזור למקור." if missing else
+                    "אף תמונה לא סומנה כנעלמת בסריקה הזו."),
+                "queue": counts,
                 "job": started.get("job"), "error": started.get("error")}
 
 
@@ -912,8 +980,13 @@ class Gallery:
         try:
             if source.startswith("adb:") and item.get("remote_path"):
                 serial = source.split(":", 1)[1]
+                from .sources import ADB_MISSING_HE, find_adb
+                exe = find_adb()
+                if not exe:
+                    job.say(f"⚠️ {ADB_MISSING_HE}")
+                    return False
                 r = subprocess.run(
-                    ["adb", "-s", serial, "pull", "-a",
+                    [exe, "-s", serial, "pull", "-a",
                      item["remote_path"], str(path)],
                     capture_output=True, text=True, timeout=1800)
                 ok = path.exists() and path.stat().st_size > 0
@@ -1247,6 +1320,7 @@ class Gallery:
             "faces": "תיוג פנים ושמות (מקומי)",
             "engines": "תיוג במנועים מקומיים",
             "engine-install": "התקנת מנוע מקומי",
+            "adb-install": "התקנת ADB (platform-tools)",
         }
         with self._jobs_lock:
             if any(j.status == "running" for j in self.jobs.values()):
@@ -1341,6 +1415,16 @@ class Gallery:
                 result = self._engines_job(job, options)
             elif kind == "engine-install":
                 result = self._engine_install_job(job, options)
+            elif kind == "adb-install":
+                from .sources import install_platform_tools
+                job.set_progress(phase="מוריד platform-tools רשמי מ-Google",
+                                 source="📱 ADB", total=None)
+                adb_path = install_platform_tools(log=job.say)
+                devices, _err = adb_devices()
+                result = (f"ADB הותקן ({adb_path}). " +
+                          (f"מחובר טלפון: {', '.join(devices)}" if devices
+                           else "עכשיו חבר טלפון ב-USB, הפעל USB "
+                                "debugging, אשר את המחשב, וסרוק שוב."))
             elif kind == "scan_pc":
                 from . import computer
                 existing = index.existing_map()
@@ -1399,8 +1483,11 @@ class Gallery:
                 from .sources import adb_pull_all
                 devices, err = adb_devices()
                 if not devices:
-                    raise ValueError(err or "לא נמצא טלפון. חבר USB "
-                                            "והפעל USB debugging")
+                    result = ((err or "לא נמצא טלפון. חבר USB והפעל "
+                                       "USB debugging") +
+                              " הטלפון דולג; שאר הגלריה לא נפגעה.")
+                    job.finish("done", result)
+                    return
                 dest = self.db_path.parent / "phone_mirror"
                 job.say(f"בודק שינויים בטלפון {devices[0]} "
                         "(כל /sdcard; מושך רק חדשות/שונות)...")
@@ -1678,6 +1765,12 @@ def make_handler(gallery: Gallery):
                         bool(body.get("enabled")))
                     return self._send(
                         400 if result.get("error") else 200, result)
+                if parsed.path == "/api/adb/install":
+                    if not body.get("confirm"):
+                        return self._send(400, {
+                            "error": "חסר אישור התקנת ADB"})
+                    return self._send(200, gallery.start_job(
+                        "adb-install", {}))
                 if parsed.path == "/api/engines/install":
                     if not body.get("confirm"):
                         return self._send(400, {

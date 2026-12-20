@@ -93,7 +93,10 @@ function renderSidebar(data) {
     `${data.stats.photos.toLocaleString("he-IL")} תמונות אישיות · ` +
     `${(data.stats.software || 0).toLocaleString("he-IL")} תוכנה/פרויקטים (מוסתרות)<br>` +
     `${fmtBytes(data.stats.bytes)} · ${data.stats.sources} מקורות · ` +
-    `${data.stats.dup_copies.toLocaleString("he-IL")} עותקים כפולים`;
+    `${data.stats.dup_copies.toLocaleString("he-IL")} עותקים כפולים` +
+    (data.missing_count
+      ? `<br>👻 ${data.missing_count.toLocaleString("he-IL")} נעלמו מהמקור (הוסתרו, לא נמחקו — יחזרו אם הקובץ יחזור)`
+      : "");
 
   const sources = $("#sources-list");
   sources.innerHTML = "";
@@ -160,6 +163,8 @@ function renderResultLine(data) {
   if (state.category) bits.push(`קטגוריה: <b>${esc(state.category)}</b>`);
   if (state.person) bits.push(`אדם: <b>${esc(state.person)}</b>`);
   if (state.source) bits.push(`מקור: <b>${esc(state.source)}</b>`);
+  if (data.count_explanation)
+    bits.push(`<span class="count-note" title="${esc(data.count_explanation)}">ℹ️ למה הספירה משתנה?</span>`);
   $("#result-line").innerHTML = bits.join(" · ");
 }
 
@@ -175,9 +180,17 @@ function cardEl(photo, index) {
   const reason = photo.reason
     ? `<div class="card-reason${photo.reason.includes("לשמירה") ? " keep" : ""}">${esc(photo.reason)}</div>`
     : "";
+  const preview = photo.cloud_only
+    ? `<div class="cloud-card" title="${esc(photo.preview_label || "")}">
+         <div class="cloud-icon">☁️</div>
+         <div class="cloud-title">בענן בלבד</div>
+         <div class="cloud-sub">${esc(photo.source_label || "ענן")}<br>התמונה לא ירדה למחשב</div>
+       </div>`
+    : `<img class="thumb" loading="lazy" src="${photo.thumb}" alt="${esc(photo.name)}"
+         onerror="this.outerHTML='<div class=&quot;cloud-card&quot;><div class=&quot;cloud-icon&quot;>🖼️</div><div class=&quot;cloud-title&quot;>אין תצוגה מקדימה</div><div class=&quot;cloud-sub&quot;>הקובץ לא זמין מקומית כרגע</div></div>'">`;
   card.innerHTML = `
     <div class="thumb-wrap">
-      <img class="thumb" loading="lazy" src="${photo.thumb}" alt="${esc(photo.name)}">
+      ${preview}
       <span class="check">✓</span>
       <span class="source-badge${photo.synced_source ? " cloud" : ""}" title="${esc(photo.origin_label || photo.source_label)}">${esc(photo.origin_label || photo.source_label)}</span>
       ${photo.is_software ? `<span class="software-badge" title="${esc(photo.software_reason || "")}">🛠️ תוכנה/פרויקט</span>` : ""}
@@ -332,10 +345,29 @@ function openLightbox(index) {
   const photo = state.photos[index];
   if (!photo) return;
   const img = $("#lb-img");
-  img.src = photo.thumb;                 // instant, then upgrade
-  const full = new Image();
-  full.onload = () => { if (state.lbIndex === index) img.src = photo.image; };
-  full.src = photo.image;
+  let cloudBox = $("#lb-cloud");
+  if (!cloudBox) {
+    cloudBox = document.createElement("div");
+    cloudBox.id = "lb-cloud"; cloudBox.className = "cloud-card lb-cloud";
+    img.parentNode.insertBefore(cloudBox, img);
+  }
+  if (photo.cloud_only) {
+    img.hidden = true; img.removeAttribute("src");
+    cloudBox.hidden = false;
+    cloudBox.innerHTML = `<div class="cloud-icon">☁️</div>
+      <div class="cloud-title">בענן בלבד</div>
+      <div class="cloud-sub">${esc(photo.preview_label || "התמונה לא ירדה למחשב")}</div>`;
+  } else {
+    cloudBox.hidden = true; img.hidden = false;
+    img.onerror = () => { img.hidden = true; cloudBox.hidden = false;
+      cloudBox.innerHTML = `<div class="cloud-icon">🖼️</div>
+        <div class="cloud-title">אין תצוגה מקדימה</div>
+        <div class="cloud-sub">הקובץ לא זמין מקומית כרגע</div>`; };
+    img.src = photo.thumb;
+    const full = new Image();
+    full.onload = () => { if (state.lbIndex === index) img.src = photo.image; };
+    full.src = photo.image;
+  }
   $("#lb-name").textContent = photo.name;
   $("#lb-caption").textContent =
     `${index + 1} מתוך ${state.photos.length} מוצגות`;
@@ -724,8 +756,16 @@ async function showApproval() {
     }
     for (const u of plan.unavailable || []) {
       const div = document.createElement("div");
-      div.className = "modal-sub";
+      div.className = "modal-sub unavailable-source";
       div.textContent = `${u.label}: ${u.reason}`;
+      if (u.action === "install_adb") {
+        const btn = document.createElement("button");
+        btn.className = "primary-btn adb-install-btn";
+        btn.textContent = "📱 התקן ADB בלחיצה אחת";
+        btn.onclick = () => installAdb(btn);
+        div.appendChild(document.createElement("br"));
+        div.appendChild(btn);
+      }
       wrap.appendChild(div);
     }
     const tiers = sum.by_tier || {}, labels = sum.tier_labels || {};
@@ -734,6 +774,23 @@ async function showApproval() {
         (t) => `${labels[t] || t}: ${fmtNum(tiers[t])}`).join(" · ");
     $("#approve-dialog").hidden = false;
   } catch (e) { toast(e.message, "error"); }
+}
+async function installAdb(btn) {
+  const answer = await askConfirm({
+    title: "📱 להתקין ADB?",
+    text: "יורד platform-tools רשמי של Google (כולל ADB) לתיקיית הגלריה במחשב. שום תמונה לא נשלחת לשום מקום. אחר כך חבר טלפון ב-USB והפעל USB debugging.",
+    okText: "כן, התקן ADB",
+  });
+  if (!answer) return;
+  try {
+    if (btn) btn.disabled = true;
+    const r = await api("/api/adb/install", {
+      method: "POST", body: JSON.stringify({confirm: true})});
+    if (r.error) return toast(r.error, "error");
+    $("#approve-dialog").hidden = true;
+    renderJob(r.job); pollJob(r.job.id);
+  } catch (e) { toast(e.message, "error"); }
+  finally { if (btn) btn.disabled = false; }
 }
 $("#approve-ok").onclick = async () => {
   const checked = $$("#approve-sources input:checked");
@@ -752,7 +809,8 @@ $("#approve-ok").onclick = async () => {
       }})});
     $("#approve-dialog").hidden = true;
     toast(`אושר: ${fmtNum(r.queued)} תמונות נכנסו לצ'אנקים ברקע ` +
-          `(${fmtNum(r.unchanged)} ללא שינוי דולגו)`);
+          `(${fmtNum(r.unchanged)} ללא שינוי דולגו)` +
+          (r.missing ? ` · ${r.missing_explanation}` : ""));
     if (r.job) { renderJob(r.job); pollJob(r.job.id); }
     load();
   } catch (e) { toast(e.message, "error"); }
