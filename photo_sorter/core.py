@@ -181,10 +181,18 @@ class Photo:
         return names
 
     def synced_source(self) -> str:
-        """Cloud id if this local file is in a synced folder."""
+        """Cloud id only if in a CONNECTED sync folder (1.7.0).
+
+        A disconnected folder merely named OneDrive/Drive is a
+        local copy: origin.classify decides from registry/env/
+        process/placeholder evidence, never from the name alone."""
         if self.source in ("pc", "folder", "") or \
                 self.source in SYNCED_SOURCE_IDS:
-            return synced_source_for_path(self.path)
+            provider = synced_source_for_path(self.path)
+            if not provider:
+                return ""
+            from .origin import is_active_synced_path
+            return provider if is_active_synced_path(self.path) else ""
         return ""
 
     def effective_source(self) -> str:
@@ -285,7 +293,9 @@ def _scan_one(p: Path, st, source, existing_norm, stats,
     # A synced folder (OneDrive/Drive/...) is an online backup copy:
     # store the cloud source, not plain pc/folder.
     if source in ("pc", "folder", ""):
-        source = synced_source_for_path(p) or source
+        from .origin import is_active_synced_path
+        if is_active_synced_path(p):
+            source = synced_source_for_path(p) or source
     old = existing_norm.get(_norm_path(p))
     if old is not None and old.sha256 and old.size == st.st_size \
             and abs((old.mtime or 0) - st.st_mtime) < 0.01:
@@ -343,9 +353,13 @@ def scan_folder(root: Path, source="folder", include_videos=False,
         # Synced cloud folders are NEVER scanned locally: opening
         # their files downloads them. They are scanned only via
         # the cloud API with separate per-source approval.
-        if synced_source_for_path(folder):
+        from .origin import is_active_synced_path
+        if is_active_synced_path(folder):
             stats_holder["synced_skipped"] = \
                 stats_holder.get("synced_skipped", 0) + 1
+            stats_holder.setdefault("synced_folders_skipped", [])
+            if str(folder) not in stats_holder["synced_folders_skipped"]:
+                stats_holder["synced_folders_skipped"].append(str(folder))
             return
         try:
             entries = list(os.scandir(folder))
@@ -354,9 +368,15 @@ def scan_folder(root: Path, source="folder", include_videos=False,
         for entry in entries:
             try:
                 if entry.is_dir(follow_symlinks=False):
-                    if synced_source_for_path(entry.path):
+                    if is_active_synced_path(entry.path):
                         stats_holder["synced_skipped"] = \
                             stats_holder.get("synced_skipped", 0) + 1
+                        stats_holder.setdefault(
+                            "synced_folders_skipped", [])
+                        if entry.path not in stats_holder[
+                                "synced_folders_skipped"]:
+                            stats_holder["synced_folders_skipped"].append(
+                                entry.path)
                     elif entry.name.lower() not in skip_names:
                         walk(Path(entry.path))
                 elif Path(entry.name).suffix.lower() in exts:
@@ -1002,6 +1022,11 @@ def delete_files(paths, trash_dir: Path, approved=False, permanent=False):
     deleted, log = [], []
     for raw in paths:
         p = Path(raw)
+        if is_cloud_placeholder(p):
+            # Moving/deleting a placeholder would download it.
+            log.append(f"⚠️ לא נמחק (placeholder בענן, לא נפתח): {p} — "
+                       "מחק דרך שירות הענן/API")
+            continue
         if not p.exists():
             log.append(f"לא קיים: {raw}")
             continue

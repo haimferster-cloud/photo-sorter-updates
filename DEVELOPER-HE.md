@@ -347,3 +347,31 @@ python -m photo_sorter version
   iCloud/Samsung מוחרגות מסריקת מחשב מקומית תמיד, בלי override.
   placeholder (`is_cloud_placeholder`) לא נפתח לעולם. ענן רק
   דרך API + אישור נפרד לכל מקור (`cloud_confirm`).
+
+
+## שכבת הבנת מקור (1.7.0)
+
+`photo_sorter/origin.py` מסווג כל תיקייה/תמונה: `local`,
+`synced_active`, `synced_disconnected`, `cloud_placeholder`,
+`app` (Claude/ChatGPT/Codex/WhatsApp/...), `phone`, `cloud_api`,
+`takeout`. כלל הברזל: **שם תיקייה הוא רמז, לא הוכחה.**
+`synced_source_for_path` (core) מזהה רק שם; `origin.classify_folder`
+מחליט פעיל/מנותק לפי ראיות מטא-דאטה בלבד — שורשי סנכרון
+רשומים (OneDrive registry/סביבה, Dropbox `info.json`, כונן
+Drive ממופה), תהליכי סנכרון, תצורת חשבון, ודגימת תכונות
+placeholder ב-`stat`. שום קובץ ענן לא נפתח לצורך סיווג.
+
+- `is_active_synced_path(path)` הוא השער היחיד להחרגת סריקה
+  מקומית (core/computer/webapp). תיקיית OneDrive מנותקת
+  נסרקת מקומית; פעילה — רק API באישור נפרד.
+- `Photo.synced_source()` מחזיר ענן רק למסונכרנת פעילה, כך
+  שאינדקס ישן מתמיין מחדש בלי סריקה ובלי שינוי סכמה.
+- `build_origin_map(photo, all)` — עותקים לפי hash, התפזרות
+  ואפקט מחיקה לכל עותק; `deletion_preview(...)` — מה יתפשט
+  ומה יישאר, לפני אישור. ממשק: `/api/origin`,
+  `/api/delete-preview`, פאנל בלייטבוקס; CLI: `origin <נתיב>`.
+- מחיקת placeholder חסומה ב-`delete_files` (העברה לפח הייתה
+  מורידה אותו). מחיקת עותק אפליקציה מקומי לא מוחקת את
+  החשבון/שיחה — המפה אומרת זאת במפורש.
+- ראיות ניתנות להזרקה (`evidence=`) לבדיקות יבשות של
+  פעיל מול מנותק בכל מערכת הפעלה.

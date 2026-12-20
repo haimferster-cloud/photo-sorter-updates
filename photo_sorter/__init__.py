@@ -1,2 +1,2 @@
-"""Local photo sorter for Haim. No cloud, no external AI."""
-__version__ = "1.6.1"
+"""גלריית התמונות שלי — local photo gallery."""
+__version__ = "1.7.0"

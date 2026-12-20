@@ -229,6 +229,18 @@ class Gallery:
     def photo_dict(self, p, people_map, dup_group=None, reason=""):
         eff = p.effective_source()
         synced = p.synced_source()
+        from .origin import app_for_path, classify_path
+        if p.source.startswith("adb:"):
+            origin = {"kind": "phone", "label": "📱 טלפון", "app": ""}
+        elif p.source in ("google-drive", "onedrive") and p.cloud_id:
+            origin = {"kind": "cloud_api",
+                      "label": f"☁️ ענן (API) · {source_label(eff)}",
+                      "app": ""}
+        elif p.source == "google-photos-takeout":
+            origin = {"kind": "takeout", "label": "🌈 עותק Takeout",
+                      "app": ""}
+        else:
+            origin = classify_path(p.path)
         sw_reason = software_reason(p)
         tags = [{"tag": t["tag"], "score": t.get("score", 0)}
                 for t in p.tags]
@@ -246,6 +258,9 @@ class Gallery:
                              if synced and not p.cloud_id
                              else source_label(eff)),
             "synced_source": synced,
+            "origin_kind": origin["kind"],
+            "origin_label": origin["label"],
+            "origin_app": origin.get("app", ""),
             "is_software": bool(sw_reason),
             "software_reason": sw_reason,
             "tags": tags,
@@ -378,9 +393,10 @@ class Gallery:
         """Cached JPEG thumbnail (Pillow). Falls back to original file.
         Never opens a cloud placeholder / synced-folder file: that
         would download it from the cloud just to show a thumbnail."""
-        from .core import is_cloud_placeholder, synced_source_for_path
+        from .core import is_cloud_placeholder
+        from .origin import is_active_synced_path
         p = Path(path)
-        if synced_source_for_path(p) or is_cloud_placeholder(p):
+        if is_active_synced_path(p) or is_cloud_placeholder(p):
             return None, None
         if not self._indexed(path) or not p.exists():
             return None, None
@@ -407,9 +423,10 @@ class Gallery:
 
     def image_bytes(self, path, width=1920):
         """Large preview: resized copy when huge, else the original."""
-        from .core import is_cloud_placeholder, synced_source_for_path
+        from .core import is_cloud_placeholder
+        from .origin import is_active_synced_path
         p = Path(path)
-        if synced_source_for_path(p) or is_cloud_placeholder(p):
+        if is_active_synced_path(p) or is_cloud_placeholder(p):
             return None, None
         if not self._indexed(path) or not p.exists():
             return None, None
@@ -473,11 +490,30 @@ class Gallery:
                 if p.source == "google-photos-takeout":
                     log.append("Google Photos: אין מחיקת API — מחק ידנית "
                                "ב-photos.google.com")
+        from .origin import deletion_preview
+        preview = deletion_preview([p.path for p in targets],
+                                   photos, everywhere=everywhere)
+        log += preview["survives"] + preview["spreads"]
         result = delete_files([p.path for p in copies], self.trash_dir,
                               approved=True, permanent=permanent)
         index.remove(result["deleted"])
         return {"deleted": len(result["deleted"]),
-                "copies": len(copies), "log": log + result["log"]}
+                "copies": len(copies), "log": log + result["log"],
+                "origin_preview": preview}
+
+    def origin_map(self, path):
+        from .origin import build_origin_map
+        index = self._index()
+        photos = index.all()
+        target = next((p for p in photos if p.path == path), None)
+        if target is None:
+            return {"error": "התמונה לא באינדקס"}
+        return build_origin_map(target, photos)
+
+    def delete_preview(self, paths, everywhere=False):
+        from .origin import deletion_preview
+        return deletion_preview(paths, self._index().all(),
+                                everywhere=everywhere)
 
     def restore(self):
         return {"log": restore_trash(self.trash_dir)}
@@ -503,6 +539,12 @@ class Gallery:
         devices, _ = adb_devices()
         report = discover_all(serial=devices[0] if devices else "")
         roots, _, _, info = computer.pc_roots()
+        from .origin import classify_folder
+        for folder in report.get("local_folders", []):
+            folder["origin"] = classify_folder(folder["path"])
+        for folder in info["user_folders"]:
+            if folder["exists"]:
+                folder["origin"] = classify_folder(folder["path"])
         return {"devices": devices, "report": report,
                 "drives": info["drives"],
                 "user_folders": info["user_folders"],
@@ -602,7 +644,12 @@ class Gallery:
                 src = "google-photos-takeout" if scope == "takeout" \
                     else "folder"
                 base = len(items)
-                from .core import synced_source_for_path as _sync_src
+                from .origin import classify_folder, is_active_synced_path
+                _sync_src = is_active_synced_path
+                _origin = classify_folder(folder)
+                job.say(f"מקור התיקייה: {_origin['label']} — "
+                        + "; ".join(_origin["evidence"] or
+                                    [_origin["delete_propagation"]]))
                 if _sync_src(folder):
                     unavailable.append({
                         "source": "synced-folder",
@@ -797,9 +844,10 @@ class Gallery:
     def _ensure_local(self, item, job):
         """Phone/cloud item -> local mirror file (pull/download only
         this approved item, only when missing/changed)."""
-        from .core import is_cloud_placeholder, synced_source_for_path
+        from .core import is_cloud_placeholder
+        from .origin import is_active_synced_path
         path = Path(item["path"])
-        if synced_source_for_path(path) or is_cloud_placeholder(path):
+        if is_active_synced_path(path) or is_cloud_placeholder(path):
             job.say(f"⚠️ דולג (תיקייה מסונכרנת/placeholder, לא נפתח "
                     f"ולא הורד): {path}")
             return False
@@ -1412,6 +1460,11 @@ def make_handler(gallery: Gallery):
                     return self._send(200, gallery.face_clusters())
                 if path == "/api/sources":
                     return self._send(200, gallery.sources_report())
+                if path == "/api/origin":
+                    result = gallery.origin_map(
+                        params.get("path", [""])[0])
+                    return self._send(400 if result.get("error")
+                                      else 200, result)
                 return self._send(404, {"error": "not found"})
             except Exception as e:
                 traceback.print_exc()
@@ -1456,6 +1509,10 @@ def make_handler(gallery: Gallery):
                         job.cancelled = True
                         job.paused = False
                     return self._send(200, {"job": job.as_dict()})
+                if parsed.path == "/api/delete-preview":
+                    return self._send(200, gallery.delete_preview(
+                        body.get("paths", []),
+                        everywhere=bool(body.get("everywhere"))))
                 if parsed.path == "/api/delete":
                     if not body.get("confirm"):
                         return self._send(400, {

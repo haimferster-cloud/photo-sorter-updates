@@ -197,9 +197,10 @@ def pc_roots(user_only=False, drives=None, include=None, exclude=None):
     if user_only:
         # Synced folders (incl. OneDrive-redirected Pictures) are
         # excluded from local scanning; cloud API only.
+        from .origin import is_active_synced_path
         roots += [Path(f["path"]) for f in user_folders()
                   if f["exists"]
-                  and not synced_source_for_path(f["path"])]
+                  and not is_active_synced_path(f["path"])]
     elif os.name == "nt":
         found = windows_drives()
         if drives:
@@ -243,13 +244,12 @@ def _dir_excluded(dirpath: Path, root: Path, excluded_norm, include_norm,
         return True                      # app data/trash: never, no override
     if _is_under(n, excluded_norm):
         return True                      # user exclusion wins
-    if synced_source_for_path(dirpath):
-        # CRITICAL: synced cloud folders (OneDrive/Google Drive/
-        # Dropbox/iCloud/Samsung) are NEVER scanned via the PC.
-        # Opening their files downloads every photo from the cloud.
-        # They are scanned only via cloud API, separately approved.
-        # No include override: even an explicit include is refused
-        # here; use the cloud source instead.
+    from .origin import is_active_synced_path
+    if is_active_synced_path(dirpath):
+        # CRITICAL: CONNECTED sync folders are NEVER scanned via
+        # the PC (opening files downloads them); cloud API only,
+        # separately approved, no include override. A disconnected
+        # folder merely named OneDrive is local and IS scanned.
         return True
     if n in include_norm:
         return False                     # the explicitly included folder itself;
@@ -288,8 +288,9 @@ def iter_pc_entries(roots, excluded_norm=(), include_norm=(),
                     if _dir_excluded(sub, root, excluded_norm,
                                      include_norm, own_norm):
                         if stats is not None:
+                            from .origin import is_active_synced_path
                             key = ("skipped_synced_dirs"
-                                   if synced_source_for_path(sub)
+                                   if is_active_synced_path(sub)
                                    else "skipped_dirs")
                             stats[key] = stats.get(key, 0) + 1
                             if key == "skipped_synced_dirs":
@@ -322,7 +323,8 @@ def iter_pc_entries(roots, excluded_norm=(), include_norm=(),
 
     for root in roots:
         root = Path(root)
-        if synced_source_for_path(root):
+        from .origin import is_active_synced_path
+        if is_active_synced_path(root):
             if stats is not None:
                 stats["skipped_synced_dirs"] = stats.get(
                     "skipped_synced_dirs", 0) + 1

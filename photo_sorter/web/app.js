@@ -179,7 +179,7 @@ function cardEl(photo, index) {
     <div class="thumb-wrap">
       <img class="thumb" loading="lazy" src="${photo.thumb}" alt="${esc(photo.name)}">
       <span class="check">✓</span>
-      <span class="source-badge${photo.synced_source ? " cloud" : ""}" title="${photo.synced_source ? "עותק בתיקייה מסונכרנת — גיבוי אונליין" : ""}">${esc(photo.source_label)}</span>
+      <span class="source-badge${photo.synced_source ? " cloud" : ""}" title="${esc(photo.origin_label || photo.source_label)}">${esc(photo.origin_label || photo.source_label)}</span>
       ${photo.is_software ? `<span class="software-badge" title="${esc(photo.software_reason || "")}">🛠️ תוכנה/פרויקט</span>` : ""}
       ${photo.dup_group ? `<span class="dup-badge">קבוצה ${photo.dup_group}</span>` : ""}
     </div>
@@ -287,11 +287,25 @@ async function tagSelected(paths) {
 
 async function deleteSelected(paths, everywhere) {
   if (!paths.length) return toast("בחר תמונות קודם (לחיצה על ✓)", "error");
+  let previewText = "";
+  try {
+    const pv = await api("/api/delete-preview", {
+      method: "POST",
+      body: JSON.stringify({paths, everywhere}),
+    });
+    const lines = pv.copies.map((c) =>
+      `• ${c.label}: ${c.delete_effect}`);
+    if (pv.spreads.length) lines.push("🌍 יתפשט: " + pv.spreads.join(" | "));
+    if (pv.survives.length) lines.push("⚠️ יישאר: " + pv.survives.join(" | "));
+    previewText = `\n\n🗺️ מפת מקור (${pv.copy_count} עותקים ידועים):\n` +
+      lines.join("\n");
+  } catch (e) { /* preview is advisory; confirm still required */ }
   const answer = await askConfirm({
     title: everywhere ? "🌍 למחוק מכל המקורות?" : "🗑️ למחוק תמונות?",
-    text: everywhere
-      ? `יימחקו כל העותקים של ${paths.length} התמונות: מחשב, טלפון, Google Drive ו-OneDrive. עותקים מקומיים עוברים לפח מקומי וניתנים לשחזור.`
-      : `${paths.length} תמונות יועברו לפח המקומי. אפשר לשחזר בכל רגע מהכפתור "שחזר מהפח".`,
+    text: (everywhere
+      ? `יימחקו כל העותקים הידועים של ${paths.length} התמונות. עותקים מקומיים עוברים לפח מקומי וניתנים לשחזור.`
+      : `${paths.length} תמונות יועברו לפח המקומי. אפשר לשחזר בכל רגע מהכפתור "שחזר מהפח".`)
+      + previewText,
     permanent: true, okText: "כן, מחק", danger: true,
   });
   if (!answer) return;
@@ -326,7 +340,7 @@ function openLightbox(index) {
   $("#lb-caption").textContent =
     `${index + 1} מתוך ${state.photos.length} מוצגות`;
   $("#lb-meta").innerHTML =
-    `${esc(photo.source_label)}${photo.synced_source ? " · גיבוי אונליין מסונכרן" : ""}<br>` +
+    `${esc(photo.origin_label || photo.source_label)}<br>` +
     (photo.is_software ? `🛠️ תמונת תוכנה/פרויקט — ${esc(photo.software_reason || "")} · לטיפול בסוף<br>` : "") +
     `📅 ${fmtDate(photo.mtime)}<br>` +
     `📐 ${photo.width || "?"}×${photo.height || "?"} · ${fmtBytes(photo.size)}` +
@@ -337,6 +351,23 @@ function openLightbox(index) {
   ].join("") || `<span class="chip-empty">אין תגים עדיין</span>`;
   $("#lb-caption-text").textContent = photo.caption || "";
   $("#lb-path").textContent = photo.path;
+  const originBody = $("#lb-origin-body");
+  originBody.textContent = "טוען מפת מקור…";
+  api(`/api/origin?path=${encodeURIComponent(photo.path)}`)
+    .then((map) => {
+      if (state.lbIndex !== index) return;
+      originBody.innerHTML =
+        `<div>${map.copy_count} עותקים ידועים באינדקס</div>` +
+        map.copies.map((c) => `<div class="origin-copy">
+          <b>${esc(c.label)}</b>
+          <div class="origin-path">${esc(c.remote_path || c.path)}</div>
+          ${c.spreads_to.length ? `<div>מתפזר ל: ${esc(c.spreads_to.join(" · "))}</div>` : ""}
+          <div>מחיקה מכאן: ${esc(c.delete_effect)}</div>
+        </div>`).join("") +
+        map.warnings.map((w) =>
+          `<div class="origin-warn">⚠️ ${esc(w)}</div>`).join("");
+    })
+    .catch((e) => { originBody.textContent = e.message; });
   $("#lb-select").textContent =
     state.selected.has(photo.path) ? "✓ נבחרה — בטל בחירה" : "בחר תמונה";
   $("#lightbox").hidden = false;

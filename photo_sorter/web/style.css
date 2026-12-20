@@ -492,3 +492,12 @@ input[type="checkbox"]{width:19px;height:19px;accent-color:var(--accent1);flex:n
 .face-info{flex:1;min-width:140px}
 .face-cluster input{flex:1;min-width:120px;padding:10px;border-radius:10px}
 .cloud-warning{color:#ffb020;font-weight:700}
+
+/* origin map (1.7.0) */
+.origin-map{margin-top:16px;background:var(--chip);border-radius:12px;padding:12px 14px;font-size:13.5px;line-height:1.7}
+.origin-map h3{margin:0 0 8px;font-size:15px}
+.origin-copy{border-top:1px solid var(--line);padding:8px 0}
+.origin-copy:first-of-type{border-top:none}
+.origin-path{direction:ltr;text-align:left;word-break:break-all;color:var(--muted);font-size:12px}
+.origin-warn{color:#e8a13a}
+#confirm-text{white-space:pre-wrap;text-align:start}

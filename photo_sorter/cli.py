@@ -162,6 +162,11 @@ def main(argv=None):
     p = sub.add_parser("sources", help="גלה מקומות גיבוי/סנכרון: מחשב + טלפון")
     p.add_argument("--serial", default="")
 
+    p = sub.add_parser("origin",
+                       help="מפת מקור: תיקייה או תמונה — מי היא, "
+                            "לאן מתפזרת, מה מחיקה תעשה")
+    p.add_argument("path", help="נתיב תיקייה או תמונה באינדקס")
+
     p = sub.add_parser("adb-pull-all",
                        help="משוך את כל התמונות מהטלפון, כל תיקייה ב-/sdcard")
     p.add_argument("--serial", default="")
@@ -460,6 +465,35 @@ def main(argv=None):
             print(line)
         return 0
 
+    if args.cmd == "origin":
+        from .origin import build_origin_map, classify_folder
+        target = Path(args.path).expanduser()
+        photos = index.all()
+        photo = next((p for p in photos
+                      if p.path == str(target)
+                      or p.sha256 == args.path), None)
+        if photo is not None:
+            m = build_origin_map(photo, photos)
+            print(f"🗺️ מפת מקור: {m['path']} · {m['copy_count']} "
+                  "עותקים ידועים")
+            for c in m["copies"]:
+                print(f"\n{c['label']}\n  {c['remote_path'] or c['path']}")
+                if c["spreads_to"]:
+                    print("  מתפזר ל: " + " · ".join(c["spreads_to"]))
+                print(f"  מחיקה מכאן: {c['delete_effect']}")
+            for w in m["warnings"]:
+                print(f"⚠️ {w}")
+            return 0
+        o = classify_folder(target)
+        print(f"🗺️ {o['path']}\n{o['label']} · מסלול סריקה: "
+              f"{o['scan_route']} · ביטחון: {o['confidence']}")
+        for e in o["evidence"]:
+            print(f"  ראיה: {e}")
+        print(f"  מחיקה: {o['delete_propagation']}")
+        for w in o["warnings"]:
+            print(f"  ⚠️ {w}")
+        return 0
+
     if args.cmd == "sources":
         from .sources import discover_all
         devices, err = adb_devices()
@@ -473,9 +507,16 @@ def main(argv=None):
         print("תיקיות משתמש: " + ", ".join(
             f"{f['label']}={f['path']}" for f in info["user_folders"]
             if f["exists"]))
-        print("תיקיות מסונכרנות במחשב (עותקים אפשריים):")
+        print("תיקיות במחשב והמקור שלהן (פעיל/מנותק/אפליקציה):")
+        from .origin import classify_folder
         for f in report["local_folders"]:
+            o = classify_folder(f["path"])
             print(f"  {f['label']}: {f['path']}")
+            print(f"    {o['label']} · מסלול סריקה: {o['scan_route']}")
+            for e in o["evidence"]:
+                print(f"    ראיה: {e}")
+            for w in o["warnings"]:
+                print(f"    ⚠️ {w}")
         if serial:
             print(f"\nאפליקציות גיבוי/סנכרון בטלפון {serial}:")
             for app in report["phone_apps"]:
@@ -631,10 +672,20 @@ def main(argv=None):
         hashes = {p.sha256 for p in targets if p.sha256}
         copies = [p for p in photos if p.sha256 in hashes] or targets
         print(f"{len(copies)} עותקים בכל המקורות:")
-        for p in copies:
-            print(f"  [{p.effective_source()}] {p.path}"
-                  + (f"  טלפון:{p.remote_path}" if p.remote_path else "")
-                  + (f"  ענן:{p.cloud_id}" if p.cloud_id else ""))
+        from .origin import deletion_preview
+        preview = deletion_preview([p.path for p in targets], photos,
+                                   everywhere=True)
+        for c in preview["copies"]:
+            print(f"  [{c['label']}] {c['path']}"
+                  + (f"  טלפון:{c['remote_path']}" if c["remote_path"] else "")
+                  + (f"  ענן:{c['cloud_id']}" if c["cloud_id"] else ""))
+            print(f"    מחיקה מכאן: {c['delete_effect']}")
+        for line in preview["spreads"]:
+            print(f"  🌍 יתפשט: {line}")
+        for line in preview["survives"]:
+            print(f"  ⚠️ יישאר: {line}")
+        for w in preview["warnings"]:
+            print(f"  ⚠️ {w}")
         if not args.yes:
             print("לא נמחק כלום. לאישור הוסף --yes")
             return 0
