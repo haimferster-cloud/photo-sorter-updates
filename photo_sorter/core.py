@@ -621,7 +621,7 @@ class LocalClipTagger:
 class Index:
     def __init__(self, db_path: Path):
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(db_path))
+        self.db = sqlite3.connect(str(db_path), timeout=30)
         self.db.execute("""CREATE TABLE IF NOT EXISTS photos(
             path TEXT PRIMARY KEY, size INTEGER, mtime REAL, sha256 TEXT,
             ahash TEXT, width INTEGER, height INTEGER, blur REAL,

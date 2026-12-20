@@ -13,3 +13,7 @@ Pillow>=10.0
 # Heavy local model (accuracy first): pip install open-clip-torch
 # Optional VLM via Ollama (separate install): ollama pull qwen2.5vl:72b
 # Cloud (Drive/OneDrive/Photos) uses only the Python standard library.
+# Reliable local face tagging (name once, auto-tag after):
+# insightface>=0.7
+# onnxruntime>=1.17   (or onnxruntime-gpu for CUDA)
+# SFace/YuNet alternative uses opencv-python-headless above.

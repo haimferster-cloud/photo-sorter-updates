@@ -28,7 +28,9 @@
       <input type="checkbox" id="show-software"> הצג תמונות תוכנה/פרויקטים
     </label>
     <div class="side-section"><div class="side-heading">מקורות</div><div id="sources-list"></div></div>
-    <div class="side-section"><div class="side-heading">אנשים</div><div id="people-list" class="chip-cloud"></div></div>
+    <div class="side-section"><div class="side-heading">אנשים</div><div id="people-list" class="chip-cloud"></div>
+      <button id="faces-btn" class="ghost-btn" title="אשכולות פנים מקומיים: תן שם פעם אחת, השאר יתויגו לבד">👥 אשכולות פנים ושמות</button>
+      <div id="queue-line" class="stats-line"></div></div>
     <div class="side-section grow"><div class="side-heading">קטגוריות</div><div id="categories-list" class="chip-cloud"></div></div>
     <div class="side-foot">
       <div id="stats-line" class="stats-line"></div>
@@ -69,7 +71,13 @@
         <button id="job-hide" class="icon-btn" title="הסתר" hidden>✕</button>
       </div>
       <div class="job-bar"><div id="job-bar-fill"></div></div>
+      <div id="job-chunk"></div>
       <div id="job-counts"></div>
+      <div class="job-controls">
+        <button id="job-pause" class="soft-btn" hidden>⏸️ השהה</button>
+        <button id="job-resume" class="soft-btn" hidden>▶️ המשך</button>
+        <button id="job-cancel" class="soft-btn" hidden>⏹️ עצור (יימשך בפתיחה הבאה)</button>
+      </div>
       <div id="job-meta"></div>
       <div id="job-current" dir="ltr"></div>
       <details id="job-details"><summary>פרטים / יומן</summary><pre id="job-log"></pre></details>
@@ -133,8 +141,13 @@
   <div class="modal-backdrop" data-close></div>
   <div class="modal-card">
     <button class="icon-btn modal-x" data-close>✕</button>
-    <h2>מה לסרוק?</h2>
-    <p class="modal-sub">הכול מקומי על המחשב שלך. שום תמונה לא יוצאת החוצה.</p>
+    <h2>סריקה חכמה בשלבים</h2>
+    <p class="modal-sub">1) מאתרים את כל התמונות בכל המקורות (מטא-דאטה בלבד) ·
+      2) אתה מאשר מקורות · 3) סריקה עמוקה ותיוג בצ'אנקים ברקע,
+      אישיות וחדשות קודם, תוכנה בסוף. אפשר לסגור — זה ממשיך בפתיחה הבאה.
+      הכול מקומי, שום תמונה לא יוצאת החוצה.</p>
+    <button class="primary-btn big" id="discover-all-btn">🔎 אתר את כל התמונות בכל המקורות</button>
+    <p class="modal-sub">או אתר במקור אחד בלבד:</p>
     <div class="scan-grid">
       <button class="scan-card" data-scan="scan_pc"><span class="scan-emoji">💻</span><b>כל המחשב</b><small>כל הכוננים ותיקיות המשתמש</small></button>
       <button class="scan-card" data-scan="phone"><span class="scan-emoji">📱</span><b>כל הטלפון</b><small>ADB — כל תיקייה, כל אפליקציה</small></button>
@@ -146,8 +159,9 @@
     <label class="field"><span>נתיב לתיקייה / Takeout (אם בחרת באלה)</span>
       <input id="scan-path" type="text" dir="ltr" placeholder="C:\Users\Haim\Pictures"></label>
     <div class="scan-options">
-      <label><input type="checkbox" id="opt-clip"> 🧠 תיוג חכם עם מודל מקומי (CLIP)</label>
-      <label><input type="checkbox" id="opt-download"> אישור הורדת מודל בהרצה ראשונה</label>
+      <label><input type="checkbox" id="opt-clip"> 🧠 תיוג נושא עם מודל מקומי כבד (CLIP/VLM)</label>
+      <label><input type="checkbox" id="opt-faces" checked> 👥 תיוג פנים ושמות (מודל מקומי אמין)</label>
+      <label><input type="checkbox" id="opt-download"> אישור הורדת מודלים מקומיים בהרצה ראשונה</label>
       <label><input type="checkbox" id="opt-user-only"> במחשב: רק תיקיות משתמש</label>
       <label><input type="checkbox" id="opt-videos"> כולל וידאו</label>
     </div>
@@ -158,6 +172,33 @@
       <button class="link-btn" id="restore-btn">שחזר מהפח המקומי</button>
     </div>
     <p class="modal-sub">ההתקדמות תופיע למעלה בגלריה — אפשר לסגור חלון זה.</p>
+  </div>
+</div>
+
+<div id="approve-dialog" class="modal" hidden>
+  <div class="modal-backdrop" data-close></div>
+  <div class="modal-card">
+    <button class="icon-btn modal-x" data-close>✕</button>
+    <h2>אשר מקורות לסריקה עמוקה</h2>
+    <p class="modal-sub" id="approve-summary"></p>
+    <div id="approve-sources"></div>
+    <div id="approve-tiers" class="modal-sub"></div>
+    <div class="modal-actions">
+      <button class="soft-btn" data-close>לא עכשיו</button>
+      <button id="approve-ok" class="primary-btn">✅ אשר והתחל סריקה עמוקה ברקע</button>
+    </div>
+  </div>
+</div>
+
+<div id="faces-dialog" class="modal" hidden>
+  <div class="modal-backdrop" data-close></div>
+  <div class="modal-card">
+    <button class="icon-btn modal-x" data-close>✕</button>
+    <h2>👥 אשכולות פנים ושמות</h2>
+    <p class="modal-sub">הפנים אושכלו מקומית בלבד. תן שם לאשכול פעם אחת —
+      כל התמונות בו יתויגו, ופנים דומות בעתיד יתויגו לבד.</p>
+    <button id="faces-run" class="primary-btn">👥 תייג פנים עכשיו (מקומי)</button>
+    <div id="faces-list"></div>
   </div>
 </div>
 

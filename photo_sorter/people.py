@@ -15,7 +15,8 @@ from pathlib import Path
 
 class People:
     def __init__(self, db_path: Path):
-        self.db = sqlite3.connect(str(db_path))
+        self.db_path = Path(db_path)
+        self.db = sqlite3.connect(str(db_path), timeout=30)
         self.db.execute("""CREATE TABLE IF NOT EXISTS people(
             id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE)""")
         self.db.execute("""CREATE TABLE IF NOT EXISTS photo_people(
@@ -78,78 +79,56 @@ class People:
             out.setdefault(path, []).append(name)
         return out
 
-    # -- face clusters (optional, local) ----------------------------
-    def cluster_faces(self, photos, threshold=0.55, log=print):
-        """Detect faces locally and group look-alike crops.
+    # -- face clusters (local models, see faces.py) ------------------
+    def cluster_faces(self, photos, threshold=None, log=print,
+                      allow_download=False, progress=None):
+        """Detect + embed faces locally and cluster by identity.
 
-        Descriptor = downscaled grayscale + color histogram of the face
-        crop. This groups the same person reasonably often; it is NOT
-        identity recognition and clusters stay unnamed until the user
-        names them. Needs opencv-python-headless; without it, returns
-        an explanatory error and manual naming still works.
+        InsightFace/ArcFace first, then OpenCV SFace, then Haar
+        fallback. Name a cluster once (name_cluster) and future
+        matching faces are auto-tagged. Already-processed photos
+        (same size+mtime+backend) are skipped, so this resumes.
         """
-        try:
-            import cv2
-            import numpy as np
-        except Exception:
-            return {"error": "אין OpenCV. התקן: pip install opencv-python-headless "
-                             "(או תייג שמות ידנית)", "clusters": []}
-        cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-        detector = cv2.CascadeClassifier(cascade_path)
-        if detector.empty():
-            return {"error": "קובץ זיהוי פנים של OpenCV לא נמצא", "clusters": []}
-        faces = []  # (path, descriptor list)
-        for photo in photos:
-            path = photo.path if hasattr(photo, "path") else str(photo)
-            try:
-                img = cv2.imread(path)
-                if img is None:
-                    continue
-                gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-                scale = 800 / max(gray.shape) if max(gray.shape) > 800 else 1.0
-                small = cv2.resize(gray, None, fx=scale, fy=scale) if scale < 1 else gray
-                found = detector.detectMultiScale(small, 1.1, 5, minSize=(40, 40))
-                for (x, y, w, h) in found:
-                    crop = cv2.resize(small[y:y + h, x:x + w], (16, 16))
-                    desc = (crop.astype("float32") / 255.0).flatten()
-                    desc = desc - desc.mean()
-                    norm = float((desc ** 2).sum() ** 0.5) or 1.0
-                    faces.append((path, (desc / norm).tolist()))
-            except Exception:
-                continue
-        log(f"זוהו {len(faces)} פנים ב-{len({f[0] for f in faces})} תמונות")
-        # greedy clustering by cosine similarity
-        clusters = []  # [{center, paths}]
-        for path, desc in faces:
-            best, best_sim = None, threshold
-            for cl in clusters:
-                sim = sum(a * b for a, b in zip(desc, cl["center"]))
-                if sim > best_sim:
-                    best, best_sim = cl, sim
-            if best is None:
-                clusters.append({"center": desc, "paths": [path]})
+        from .faces import FaceClusters, FaceEngine
+        from .pipeline import priority_tier
+        engine = FaceEngine(allow_download=allow_download, log=log)
+        if not engine.available:
+            return {"error": "אין מנוע פנים מקומי. התקן: pip install "
+                             "insightface onnxruntime (אמין) או "
+                             "opencv-python-headless (SFace), ואז הרץ "
+                             "עם אישור הורדת מודל בהרצה ראשונה.",
+                    "clusters": [], "backend": ""}
+        clusters = FaceClusters(self.db_path, self)
+        ordered = sorted(photos, key=lambda ph: (
+            priority_tier(ph.path, ph.mtime, ph.source,
+                          ph.width, ph.height), -ph.mtime))
+        done = faces_n = skipped = 0
+        for i, photo in enumerate(ordered, 1):
+            if clusters.is_done(photo.path, photo.size, photo.mtime,
+                                engine.backend):
+                skipped += 1
             else:
-                n = len(best["paths"])
-                best["center"] = [(c * n + d) / (n + 1)
-                                  for c, d in zip(best["center"], desc)]
-                if path not in best["paths"]:
-                    best["paths"].append(path)
-        self.db.execute("DELETE FROM face_clusters")
-        out = []
-        for cid, cl in enumerate(clusters, 1):
-            for path in cl["paths"]:
-                self.db.execute(
-                    "INSERT OR REPLACE INTO face_clusters VALUES(?,?,?)",
-                    (cid, path, json.dumps(cl["center"][:32])))
-            out.append({"cluster_id": cid, "photos": len(cl["paths"]),
-                        "paths": cl["paths"]})
-        self.db.commit()
-        out.sort(key=lambda c: -c["photos"])
-        return {"error": "", "clusters": out}
+                found = engine.faces_in(photo.path)
+                clusters.add_photo(photo, found, engine.backend)
+                faces_n += len(found)
+                done += 1
+            if progress:
+                progress(i, len(ordered))
+        log(f"פנים ({engine.backend}): עובדו {done}, דולגו {skipped} "
+            f"שכבר עובדו, נמצאו {faces_n} פנים")
+        return {"error": "", "backend": engine.backend,
+                "clusters": clusters.list_clusters(),
+                "processed": done, "skipped": skipped, "faces": faces_n}
 
     def name_cluster(self, cluster_id, name):
+        from .faces import FaceClusters
+        n = FaceClusters(self.db_path, self).name_cluster(
+            cluster_id, name)
+        if n:
+            return n
         paths = [r[0] for r in self.db.execute(
-            "SELECT path FROM face_clusters WHERE cluster_id=?", (cluster_id,))]
+            "SELECT path FROM face_clusters WHERE cluster_id=?",
+            (cluster_id,))]
         if not paths:
             return 0
         return self.tag_paths(paths, name, source=f"cluster:{cluster_id}")

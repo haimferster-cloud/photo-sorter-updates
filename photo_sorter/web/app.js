@@ -116,6 +116,10 @@ function renderSidebar(data) {
   const people = $("#people-list");
   people.innerHTML = data.people.length ? "" :
     `<div class="chip-empty">עוד לא תייגת אנשים.<br>בחר תמונות ולחץ "תייג אדם".</div>`;
+  const q = data.queue || {};
+  $("#queue-line").textContent = q.pending
+    ? `⏳ בתור סריקה עמוקה: ${fmtNum(q.pending)} תמונות (ממשיך ברקע)`
+    : "";
   $("#people-names").innerHTML =
     data.people.map((p) => `<option value="${esc(p.name)}">`).join("");
   for (const p of data.people) {
@@ -377,6 +381,8 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     // Close only the topmost layer, and always settle the promise.
     if (!$("#confirm-dialog").hidden) closeConfirm(null);
+    else if (!$("#approve-dialog").hidden) $("#approve-dialog").hidden = true;
+    else if (!$("#faces-dialog").hidden) $("#faces-dialog").hidden = true;
     else if (!$("#scan-dialog").hidden) $("#scan-dialog").hidden = true;
     else if (!$("#lightbox").hidden) closeLightbox();
     return;
@@ -463,6 +469,7 @@ $("#menu-btn").onclick = () => $("#sidebar").classList.toggle("open");
 
 /* ---------------------------------------------------------- scan jobs */
 $("#scan-btn").onclick = () => { $("#scan-dialog").hidden = false; };
+$("#discover-all-btn").onclick = () => startScan("all");
 $$("[data-close]").forEach((el) => {
   el.addEventListener("click", () => {
     const modal = el.closest(".modal");
@@ -482,17 +489,25 @@ async function startScan(kind) {
   }
   const options = {
     clip: $("#opt-clip").checked,
+    faces: $("#opt-faces").checked,
     allow_download: $("#opt-download").checked,
     user_only: $("#opt-user-only").checked,
     videos: $("#opt-videos").checked,
     folder: path, source: path,
   };
+  // Auth jobs stay direct; every scan starts as discovery
+  // (metadata only), then the user approves sources for deep scan.
+  const isAuth = kind.startsWith("cloud_auth");
   try {
     const r = await api("/api/jobs", {
-      method: "POST", body: JSON.stringify({kind, options}),
+      method: "POST",
+      body: JSON.stringify(isAuth ? {kind, options}
+        : {kind: "discover", options: {...options, scope: kind}}),
     });
     if (r.error) return toast(r.error, "error");
     $("#scan-dialog").hidden = true;
+  $("#approve-dialog").hidden = true;
+  $("#faces-dialog").hidden = true;
     renderJob(r.job);
     pollJob(r.job.id);
   } catch (e) { toast(e.message, "error"); }
@@ -539,6 +554,12 @@ function renderJob(job) {
   if (job.status === "done" && job.result) counts.push(job.result);
   if (job.status === "error") counts.push(job.result || job.progress);
   $("#job-counts").textContent = counts.join(" · ");
+  $("#job-chunk").textContent = job.chunk || "";
+  const running = job.status === "running";
+  $("#job-pause").hidden = !(running && !job.paused);
+  $("#job-resume").hidden = !(running && job.paused);
+  $("#job-cancel").hidden = !running;
+  state.currentJob = job.id;
   const meta = [];
   if (job.source) meta.push(`מקור: ${job.source}`);
   meta.push(`זמן שעבר: ${fmtDuration(job.elapsed_sec)}`);
@@ -572,6 +593,8 @@ function pollJob(id) {
         toast(job.result || job.progress,
               job.status === "done" ? "success" : "error");
         load();
+        if (job.kind === "discover" && job.status === "done")
+          showApproval();
       }
     } catch (e) {
       clearInterval(jobTimer);
@@ -626,6 +649,8 @@ $("#restore-btn").onclick = async () => {
 function resetUiState() {
   closeConfirm(null);
   $("#scan-dialog").hidden = true;
+  $("#approve-dialog").hidden = true;
+  $("#faces-dialog").hidden = true;
   $("#job-panel").hidden = true;
   $("#lightbox").hidden = true;
   state.lbIndex = -1;
@@ -639,6 +664,123 @@ function resetUiState() {
   $("#confirm-permanent-wrap").hidden = true;
   document.body.style.overflow = "";
 }
+
+
+/* ---------------------------------- approval + faces + job control */
+async function showApproval() {
+  try {
+    const {plan, queue} = await api("/api/plan");
+    if (!plan) return;
+    const sum = plan.summary || {};
+    $("#approve-summary").textContent =
+      `אותרו ${fmtNum(sum.total)} תמונות · ${fmtNum(sum.new)} חדשות · ` +
+      `${fmtNum(sum.changed)} שונו · ${fmtNum(sum.unchanged)} ללא שינוי ` +
+      `(לא ייסרקו מחדש). סמן מקורות לאישור:`;
+    const wrap = $("#approve-sources");
+    wrap.innerHTML = "";
+    for (const src of plan.sources || []) {
+      const label = document.createElement("label");
+      label.className = "check-line approve-source";
+      label.innerHTML =
+        `<input type="checkbox" checked value="${esc(src.id)}"> ` +
+        `<b>${esc(src.label)}</b> — ${fmtNum(src.count)} תמונות · ` +
+        `${fmtNum(src.new)} חדשות · ${fmtNum(src.changed)} שונו · ` +
+        `${fmtNum(src.unchanged)} ללא שינוי · ${fmtBytes(src.bytes)}`;
+      wrap.appendChild(label);
+    }
+    for (const u of plan.unavailable || []) {
+      const div = document.createElement("div");
+      div.className = "modal-sub";
+      div.textContent = `${u.label}: ${u.reason}`;
+      wrap.appendChild(div);
+    }
+    const tiers = sum.by_tier || {}, labels = sum.tier_labels || {};
+    $("#approve-tiers").textContent = "סדר עדיפויות: " +
+      Object.keys(tiers).sort().map(
+        (t) => `${labels[t] || t}: ${fmtNum(tiers[t])}`).join(" · ");
+    $("#approve-dialog").hidden = false;
+  } catch (e) { toast(e.message, "error"); }
+}
+$("#approve-ok").onclick = async () => {
+  const sources = $$("#approve-sources input:checked")
+    .map((el) => el.value);
+  if (!sources.length) return toast("בחר לפחות מקור אחד", "error");
+  try {
+    const r = await api("/api/approve", {method: "POST",
+      body: JSON.stringify({sources, confirm: true, options: {
+        clip: $("#opt-clip").checked,
+        faces: $("#opt-faces").checked,
+        allow_download: $("#opt-download").checked,
+      }})});
+    $("#approve-dialog").hidden = true;
+    toast(`אושר: ${fmtNum(r.queued)} תמונות נכנסו לצ'אנקים ברקע ` +
+          `(${fmtNum(r.unchanged)} ללא שינוי דולגו)`);
+    if (r.job) { renderJob(r.job); pollJob(r.job.id); }
+    load();
+  } catch (e) { toast(e.message, "error"); }
+};
+
+async function jobControl(action) {
+  if (!state.currentJob) return;
+  try {
+    const {job} = await api("/api/job/control", {method: "POST",
+      body: JSON.stringify({id: state.currentJob, action})});
+    renderJob(job);
+  } catch (e) { toast(e.message, "error"); }
+}
+$("#job-pause").onclick = () => jobControl("pause");
+$("#job-resume").onclick = () => jobControl("resume");
+$("#job-cancel").onclick = () => jobControl("cancel");
+
+async function showFaces() {
+  $("#faces-dialog").hidden = false;
+  const list = $("#faces-list");
+  list.innerHTML = "טוען אשכולות…";
+  try {
+    const {clusters} = await api("/api/face-clusters");
+    if (!clusters.length) {
+      list.innerHTML = `<p class="modal-sub">עוד אין אשכולות פנים. ` +
+        `לחץ "תייג פנים עכשיו" — המודל רץ מקומית בלבד.</p>`;
+      return;
+    }
+    list.innerHTML = "";
+    for (const cl of clusters) {
+      const row = document.createElement("div");
+      row.className = "face-cluster";
+      row.innerHTML =
+        (cl.thumb ? `<img class="face-thumb" src="${cl.thumb}" alt="">` : "") +
+        `<div class="face-info"><b>${cl.name ? "👤 " + esc(cl.name)
+          : "אשכול בלי שם"}</b><br>` +
+        `${fmtNum(cl.photos)} תמונות · ${fmtNum(cl.faces)} פנים · ` +
+        `${esc(cl.backend)}</div>` +
+        `<input type="text" placeholder="שם האדם" value="${esc(cl.name)}">` +
+        `<button class="soft-btn">שמור שם</button>`;
+      const input = row.querySelector("input");
+      row.querySelector("button").onclick = async () => {
+        const name = input.value.trim();
+        if (!name) return toast("כתוב שם קודם", "error");
+        try {
+          const r = await api("/api/name-cluster", {method: "POST",
+            body: JSON.stringify({cluster_id: cl.cluster_id, name})});
+          toast(`תויגו ${fmtNum(r.tagged)} תמונות בשם ${r.name} 👤`);
+          showFaces(); load();
+        } catch (e) { toast(e.message, "error"); }
+      };
+      list.appendChild(row);
+    }
+  } catch (e) { list.textContent = e.message; }
+}
+$("#faces-btn").onclick = showFaces;
+$("#faces-run").onclick = async () => {
+  try {
+    const r = await api("/api/jobs", {method: "POST",
+      body: JSON.stringify({kind: "faces", options: {
+        allow_download: $("#opt-download").checked}})});
+    if (r.error) return toast(r.error, "error");
+    $("#faces-dialog").hidden = true;
+    renderJob(r.job); pollJob(r.job.id);
+  } catch (e) { toast(e.message, "error"); }
+};
 
 /* ---------------------------------------------------------- updates */
 async function showVersion() {

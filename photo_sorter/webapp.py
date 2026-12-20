@@ -90,13 +90,21 @@ class Job:
         self.changes = {}            # new/changed/unchanged/missing...
         self._phase_started = self.started
         self._phase_done0 = 0
+        self.paused = False
+        self.cancelled = False
+        self.chunk = ""              # e.g. "צ'אנק 3 · אישיות חדשות"
+        self.done_cost = 0.0         # cost-weighted progress (ETA)
+        self.total_cost = None
+        from .pipeline import StableEta
+        self._eta = StableEta()
 
     def say(self, line):
         self.log.append(str(line))
         self.progress = str(line)
 
     def set_progress(self, done=None, total=None, found=None, phase=None,
-                     source=None, current=None, changes=None):
+                     source=None, current=None, changes=None, chunk=None,
+                     done_cost=None, total_cost=None):
         now = time.time()
         if phase is not None and phase != self.phase:
             self.phase = phase
@@ -125,6 +133,12 @@ class Job:
             self.changes = {k: changes.get(k, 0) for k in
                             ("new", "changed", "unchanged", "returned",
                              "missing", "errors")}
+        if chunk is not None:
+            self.chunk = chunk
+        if done_cost is not None:
+            self.done_cost = done_cost
+        if total_cost is not None:
+            self.total_cost = total_cost
 
     def finish(self, status, result):
         self.status = status
@@ -142,13 +156,26 @@ class Job:
         rate = None
         if self.status == "done":
             percent = 100.0
+        elif self.total_cost:
+            # Cost-weighted: personal/model photos count more than
+            # software/unchanged, so percent+ETA track real work.
+            percent = min(99.9, 100.0 * self.done_cost / self.total_cost)
+            eta = self._eta.eta(self.total_cost - self.done_cost,
+                                total_cost=self.total_cost, now=now)
+            rate = self._eta.rate
         elif self.total:
             percent = min(99.9, 100.0 * self.done / self.total)
             worked = self.done - self._phase_done0
             phase_elapsed = now - self._phase_started
             if worked > 0 and phase_elapsed > 1.0 and self.done < self.total:
-                rate = worked / phase_elapsed
-                eta = (self.total - self.done) / rate
+                # EMA-smoothed + monotonic display: ETA counts down,
+                # it does not bounce up on one slow stretch.
+                self._eta.observe_chunk(worked, phase_elapsed) \
+                    if not hasattr(self, "_eta_seeded") else None
+                self._eta_seeded = True
+                eta = self._eta.eta(self.total - self.done,
+                                    total_cost=self.total, now=now)
+                rate = self._eta.rate
         return {"id": self.id, "kind": self.kind, "title": self.title,
                 "status": self.status, "progress": self.progress,
                 "log": self.log[-40:], "result": self.result,
@@ -156,6 +183,8 @@ class Job:
                 "current": self.current,
                 "done": self.done, "total": self.total,
                 "found": self.found, "changes": self.changes,
+                "chunk": self.chunk, "paused": self.paused,
+                "cancelled": self.cancelled,
                 "percent": (round(percent, 1) if percent is not None
                             else None),
                 "elapsed_sec": round(elapsed),
@@ -325,6 +354,7 @@ class Gallery:
             "categories": [{"name": c, "count": cat_counts.get(c, 0)}
                            for c in CATEGORIES],
             "people": people.list_people(),
+            "queue": self._queue().counts(),
             "stats": {
                 "photos": len(personal),
                 "personal": len(personal),
@@ -482,6 +512,434 @@ class Gallery:
             return jobs[-1].as_dict()
         return None
 
+    # ------------------------------------------------ pipeline 1.6.0
+    def _queue(self):
+        from .pipeline import WorkQueue
+        return WorkQueue(self.db_path)
+
+    def plan_state(self):
+        queue = self._queue()
+        saved = queue.load_plan()
+        counts = queue.counts()
+        if not saved:
+            return {"plan": None, "approved": [], "queue": counts}
+        plan = saved["plan"]
+        return {"plan": {k: plan.get(k) for k in
+                         ("created", "scope", "summary", "sources",
+                          "unavailable")},
+                "approved": saved["approved"], "queue": counts}
+
+    def _discover(self, job, options):
+        """Stage 1: locate every photo in every source, metadata
+        only. No file opened/hashed/downloaded/tagged."""
+        from .pipeline import priority_tier, summarize_items
+        scope = options.get("scope") or "all"
+        items, unavailable = [], []
+        index = self._index()
+        existing = index.existing_map()
+        existing_norm = {os.path.normcase(os.path.abspath(k)): v
+                         for k, v in existing.items()}
+        now = time.time()
+
+        def add(path, source, size, mtime, remote_path="", cloud_id=""):
+            items.append({
+                "path": str(path), "source": source,
+                "remote_path": remote_path, "cloud_id": cloud_id,
+                "size": int(size or 0), "mtime": float(mtime or 0),
+                "tier": priority_tier(path, mtime, source, now=now)})
+
+        if scope in ("all", "scan_pc", "pc"):
+            from . import computer
+            job.set_progress(phase="שלב 1: מאתר תמונות במחשב (מטא-דאטה בלבד)",
+                             source="💻 המחשב", done=0, total=None)
+            roots, excluded, include_norm, _info = computer.pc_roots(
+                user_only=bool(options.get("user_only")),
+                drives=options.get("drives") or None,
+                include=options.get("include") or None,
+                exclude=options.get("exclude") or None)
+            for path, st in computer.iter_pc_entries(
+                    roots, excluded, include_norm,
+                    include_videos=bool(options.get("videos"))):
+                from .core import synced_source_for_path
+                add(path, synced_source_for_path(path) or "pc",
+                    st.st_size, st.st_mtime)
+                if len(items) % 1000 == 0:
+                    job.set_progress(done=len(items), found=len(items),
+                                     current=str(path))
+            job.say(f"מחשב: אותרו {len(items):,} תמונות (בלי לפתוח אף אחת)")
+        if scope in ("all", "scan_folder", "folder", "takeout"):
+            folder = Path(options.get("folder") or
+                          options.get("source") or "").expanduser()
+            if folder.exists() and folder.is_dir():
+                from .core import IMAGE_EXTS, VIDEO_EXTS
+                exts = IMAGE_EXTS | (VIDEO_EXTS if options.get("videos")
+                                     else set())
+                src = "google-photos-takeout" if scope == "takeout" \
+                    else "folder"
+                base = len(items)
+                for root, _dirs, files in os.walk(folder):
+                    for name in files:
+                        if Path(name).suffix.lower() in exts:
+                            fp = Path(root) / name
+                            try:
+                                st = fp.stat()
+                            except OSError:
+                                continue
+                            add(fp, src, st.st_size, st.st_mtime)
+                job.say(f"{folder}: אותרו {len(items)-base:,} תמונות")
+            elif scope in ("scan_folder", "folder", "takeout"):
+                raise ValueError(f"התיקייה לא קיימת: {folder}")
+        if scope in ("all", "phone"):
+            devices, err = adb_devices()
+            if devices:
+                from .sources import (adb_phone_inventory,
+                                      adb_phone_metadata)
+                serial = devices[0]
+                job.set_progress(
+                    phase="שלב 1: מאתר תמונות בטלפון (רשימה בלבד)",
+                    source="📱 טלפון", total=None)
+                remote = adb_phone_inventory(
+                    serial, include_videos=bool(options.get("videos")),
+                    log=job.say)
+                meta = adb_phone_metadata(serial, remote)
+                dest = self.db_path.parent / "phone_mirror" / serial
+                for rp in remote:
+                    size, mtime = meta.get(rp, (0, 0))
+                    add(dest / rp.lstrip("/"), f"adb:{serial}",
+                        size, mtime, remote_path=rp)
+                job.say(f"טלפון: אותרו {len(remote):,} תמונות")
+            elif scope == "phone":
+                raise ValueError(err or "לא נמצא טלפון ב-ADB")
+            else:
+                unavailable.append({"source": "phone",
+                                    "label": "📱 טלפון",
+                                    "reason": "לא מחובר טלפון ב-ADB"})
+        for scope_name, source_id, label in (
+                ("cloud_drive", "google-drive", "☁️ Google Drive"),
+                ("cloud_onedrive", "onedrive", "☁️ OneDrive")):
+            if scope not in ("all", scope_name):
+                continue
+            try:
+                from . import cloud
+                job.set_progress(
+                    phase=f"שלב 1: מאתר תמונות ב-{label} (רשימה בלבד)",
+                    source=label, total=None)
+                if source_id == "google-drive":
+                    listed = cloud.drive_list_images(log=job.say)
+                    base = cloud.MIRROR / "google-drive"
+                    for it in listed:
+                        local = base / f"{it['id'][:12]}_{it.get('name') or it['id']}"
+                        add(local, source_id, it.get("size"),
+                            cloud._iso_epoch(it.get("modifiedTime")),
+                            cloud_id=it["id"])
+                else:
+                    listed = cloud.onedrive_list_images(log=job.say)
+                    base = cloud.MIRROR / "onedrive"
+                    for it in listed:
+                        local = base / f"{it['id'][:16]}_{it.get('name') or it['id']}"
+                        add(local, source_id, it.get("size"),
+                            cloud._iso_epoch(
+                                it.get("lastModifiedDateTime")),
+                            cloud_id=it["id"])
+                job.say(f"{label}: אותרו {len(listed):,} תמונות")
+            except Exception as e:
+                if scope == scope_name:
+                    raise
+                unavailable.append({"source": source_id, "label": label,
+                                    "reason": f"לא מחובר / לא זמין: {e}"})
+        items.sort(key=lambda it: (it["tier"], -it["mtime"], it["path"]))
+        summary = summarize_items(items, existing_norm)
+        sources = []
+        for src, s in sorted(summary["by_source"].items(),
+                             key=lambda kv: -kv[1]["count"]):
+            sources.append({"id": src, "label": source_label(src),
+                            **s})
+        plan = {"created": now, "scope": scope, "items": items,
+                "summary": summary, "sources": sources,
+                "unavailable": unavailable,
+                "options": {k: options.get(k) for k in
+                            ("clip", "vlm", "faces", "allow_download",
+                             "model", "device", "videos", "user_only")}}
+        self._queue().save_plan(plan, approved=[])
+        job.set_progress(phase="מחכה לאישור מקורות", done=len(items),
+                         total=len(items), found=len(items))
+        return (f"אותרו {summary['total']:,} תמונות בכל המקורות · "
+                f"{summary['new']:,} חדשות · {summary['changed']:,} שונו · "
+                f"{summary['unchanged']:,} ללא שינוי. "
+                "עכשיו אשר מקורות לסריקה עמוקה.")
+
+    def approve_plan(self, sources, options=None):
+        """Stage 2: user approves sources -> enqueue deep chunks.
+        Only new/changed enter the queue; unchanged keep memory."""
+        queue = self._queue()
+        saved = queue.load_plan()
+        if not saved:
+            return {"error": "אין תוכנית גילוי. קודם אתר את כל התמונות."}
+        plan = saved["plan"]
+        options = {**(plan.get("options") or {}), **(options or {})}
+        wanted = set(sources or [])
+        if not wanted:
+            return {"error": "בחר לפחות מקור אחד לאישור"}
+        index = self._index()
+        existing = index.existing_map()
+        existing_norm = {os.path.normcase(os.path.abspath(k)): v
+                         for k, v in existing.items()}
+        todo, unchanged, seen_paths = [], 0, set()
+        for it in plan.get("items", []):
+            if it["source"] not in wanted:
+                continue
+            seen_paths.add(os.path.normcase(
+                os.path.abspath(it["path"])))
+            old = existing_norm.get(os.path.normcase(
+                os.path.abspath(it["path"])))
+            if old is not None and old.sha256 and \
+                    old.size == it["size"] and \
+                    abs((old.mtime or 0) - it["mtime"]) < 0.01:
+                unchanged += 1
+                if old.missing:
+                    old.missing = False
+                    old.last_seen = time.time()
+                    index.upsert_many([old])
+                continue
+            todo.append(it)
+        # Approved complete sources: indexed files no longer listed
+        # are missing (hidden, never deleted).
+        missing = []
+        for old in existing.values():
+            if old.missing or old.effective_source() not in wanted:
+                continue
+            if os.path.normcase(os.path.abspath(old.path)) \
+                    not in seen_paths:
+                missing.append(old.path)
+        if missing:
+            index.mark_missing(missing)
+        queue.enqueue(todo, options=options)
+        queue.set_approved(sorted(wanted))
+        counts = queue.counts()
+        started = self.start_job("deep", options)
+        return {"queued": len(todo), "unchanged": unchanged,
+                "missing": len(missing), "queue": counts,
+                "job": started.get("job"), "error": started.get("error")}
+
+    def resume_pending(self):
+        """After closing/reopening: approved chunks resume by
+        themselves in the background (approval already given)."""
+        try:
+            counts = self._queue().counts()
+            if counts["pending"]:
+                return self.start_job("deep", {})
+        except Exception:
+            pass
+        return None
+
+    def _ensure_local(self, item, job):
+        """Phone/cloud item -> local mirror file (pull/download only
+        this approved item, only when missing/changed)."""
+        path = Path(item["path"])
+        if path.exists() and path.stat().st_size > 0 and \
+                (not item["size"] or
+                 path.stat().st_size == item["size"]):
+            return True
+        source = item["source"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if source.startswith("adb:") and item.get("remote_path"):
+                serial = source.split(":", 1)[1]
+                r = subprocess.run(
+                    ["adb", "-s", serial, "pull", "-a",
+                     item["remote_path"], str(path)],
+                    capture_output=True, text=True, timeout=1800)
+                ok = path.exists() and path.stat().st_size > 0
+                if ok and item["mtime"]:
+                    os.utime(path, (item["mtime"], item["mtime"]))
+                return ok
+            if source == "google-drive" and item.get("cloud_id"):
+                from . import cloud
+                cloud.drive_download(item["cloud_id"], path)
+            elif source == "onedrive" and item.get("cloud_id"):
+                from . import cloud
+                cloud.onedrive_download(item["cloud_id"], path)
+            else:
+                return path.exists()
+            if item["mtime"] and path.exists():
+                os.utime(path, (item["mtime"], item["mtime"]))
+            return path.exists() and path.stat().st_size > 0
+        except Exception as e:
+            job.say(f"הורדה/משיכה נכשלה {item['path']}: {e}")
+            return False
+
+    def _deep(self, job, options):
+        """Stage 3: prioritized background chunks, resumable."""
+        from .pipeline import CHUNK_SIZE, TIER_COST, TIER_LABELS
+        queue = self._queue()
+        index = self._index()
+        counts = queue.counts()
+        if not counts["pending"]:
+            return "אין צ'אנקים ממתינים — הכול כבר נסרק לעומק."
+        first = queue.pending(limit=1)[0]
+        options = {**first.get("options", {}), **(options or {})}
+        tagger = self._tagger(job, options)
+        face_engine = face_clusters = None
+        if options.get("faces", True):
+            from .faces import FaceClusters, FaceEngine
+            face_engine = FaceEngine(
+                allow_download=bool(options.get("allow_download")),
+                log=job.say)
+            if face_engine.available:
+                face_clusters = FaceClusters(self.db_path,
+                                             self._people())
+            else:
+                job.say("תיוג פנים ידלג הפעם (אין מנוע מקומי). "
+                        "להתקנה: pip install insightface onnxruntime")
+        total = counts["pending"]
+        total_cost = counts["pending_cost"] or 1.0
+        done = 0
+        done_cost = 0.0
+        chunk_no = 0
+        faces_n = auto_named = errors = 0
+        job.set_progress(phase="שלב 3: סריקה עמוקה בצ'אנקים ברקע",
+                         done=0, total=total, found=total,
+                         done_cost=0, total_cost=total_cost)
+        while True:
+            while job.paused and not job.cancelled:
+                job.set_progress(phase="מושהה (הצ'אנקים נשמרים)")
+                time.sleep(0.5)
+            if job.cancelled:
+                left = queue.counts()["pending"]
+                return (f"נעצר לבקשתך. {left:,} תמונות נשארו בתור "
+                        "וימשיכו בפתיחה הבאה.")
+            batch = queue.pending(limit=CHUNK_SIZE)
+            if not batch:
+                break
+            chunk_no += 1
+            tier = batch[0]["tier"]
+            chunk_cost = sum(TIER_COST.get(b["tier"], 1.5)
+                             for b in batch)
+            started = time.time()
+            job.set_progress(
+                phase="שלב 3: סריקה עמוקה בצ'אנקים ברקע",
+                chunk=f"צ'אנק {chunk_no} · {TIER_LABELS.get(tier, tier)}"
+                      f" · {len(batch)} תמונות",
+                source=source_label(batch[0]["source"]),
+                done=done, total=total, done_cost=done_cost,
+                total_cost=total_cost)
+            ready, failed = [], []
+            for item in batch:
+                if self._ensure_local(item, job):
+                    ready.append(item)
+                else:
+                    failed.append(item["path"])
+            # group by source for scan_files remote/cloud maps
+            photos_all = []
+            by_source = {}
+            for item in ready:
+                by_source.setdefault(item["source"], []).append(item)
+            existing = index.existing_map()
+            for source, group in by_source.items():
+                stats = {}
+                photos = scan_files(
+                    [g["path"] for g in group], source=source,
+                    remote_map={g["path"]: g["remote_path"]
+                                for g in group if g["remote_path"]},
+                    cloud_map={g["path"]: g["cloud_id"]
+                               for g in group if g["cloud_id"]},
+                    existing=existing, stats_out=stats,
+                    complete=False)
+                photos_all.extend(photos)
+                got = {p.path for p in photos}
+                failed.extend(g["path"] for g in group
+                              if g["path"] not in got)
+            tier_by_path = {b["path"]: b["tier"] for b in batch}
+            for photo in photos_all:
+                if job.cancelled:
+                    break
+                photo_tier = tier_by_path.get(photo.path, 3)
+                # Model tagging: personal first; software last and
+                # rule-tags only (no expensive model on SDK icons).
+                if tagger and photo_tier < 4 and \
+                        not is_software_photo(photo):
+                    tagger.tag(photo)
+                    if hasattr(tagger, "embed"):
+                        vec = tagger.embed(photo)
+                        if vec:
+                            index.set_embedding(photo.path, vec)
+                if face_engine and face_clusters and photo_tier < 4 \
+                        and not is_software_photo(photo) and \
+                        not face_clusters.is_done(
+                            photo.path, photo.size, photo.mtime,
+                            face_engine.backend):
+                    found = face_engine.faces_in(photo.path)
+                    summary = face_clusters.add_photo(
+                        photo, found, face_engine.backend)
+                    faces_n += summary["faces"]
+                    auto_named += len(summary["auto_named"])
+            index.upsert_many(photos_all)
+            done_paths = [p.path for p in photos_all]
+            if done_paths:
+                queue.mark(done_paths, "done")
+            if failed:
+                queue.mark(failed, "error")
+                errors += len(failed)
+            done += len(batch)
+            done_cost += chunk_cost
+            job._eta.observe_chunk(chunk_cost,
+                                   max(0.01, time.time() - started))
+            job.set_progress(done=done, total=total,
+                             done_cost=done_cost, total_cost=total_cost,
+                             current=batch[-1]["path"])
+            job.say(f"צ'אנק {chunk_no} הסתיים: {done:,}/{total:,} · "
+                    f"{TIER_LABELS.get(tier, tier)}")
+        queue.clear_done()
+        return (f"הסריקה העמוקה הסתיימה: {done:,} תמונות בצ'אנקים "
+                f"לפי עדיפות · {faces_n:,} פנים תויגו לאשכולות"
+                + (f" · {auto_named:,} שמות ניתנו אוטומטית" if auto_named
+                   else "")
+                + (f" · {errors:,} שגיאות" if errors else "")
+                + f". באינדקס {index.count():,}")
+
+    def _faces_job(self, job, options):
+        from .pipeline import TIER_COST, priority_tier
+        index = self._index()
+        photos = [p for p in index.all()
+                  if not is_software_photo(p)]
+        photos.sort(key=lambda p: (
+            priority_tier(p.path, p.mtime, p.source, p.width, p.height),
+            -p.mtime))
+        job.set_progress(phase="תיוג פנים ושמות (מקומי)",
+                         done=0, total=len(photos), found=len(photos),
+                         done_cost=0,
+                         total_cost=sum(TIER_COST.get(
+                             priority_tier(p.path, p.mtime, p.source),
+                             1.5) for p in photos) or 1)
+        result = self._people().cluster_faces(
+            photos, log=job.say,
+            allow_download=bool(options.get("allow_download")),
+            progress=lambda i, n: job.set_progress(done=i, total=n))
+        if result["error"]:
+            raise ValueError(result["error"])
+        unnamed = [c for c in result["clusters"] if not c["name"]]
+        return (f"פנים ({result['backend']}): {result['faces']:,} פנים, "
+                f"{len(result['clusters'])} אשכולות, "
+                f"{len(unnamed)} בלי שם — תן שם פעם אחת "
+                "ב'אשכולות פנים' והשאר יתויגו לבד.")
+
+    def face_clusters(self):
+        from .faces import FaceClusters
+        clusters = FaceClusters(self.db_path, self._people())
+        out = []
+        for cl in clusters.list_clusters():
+            rep = cl["representative"]
+            out.append({**cl, "paths": cl["paths"][:50],
+                        "thumb": f"/api/thumb?path={quote(rep)}"
+                                 f"&t={self.token}" if rep else ""})
+        return {"clusters": out}
+
+    def name_cluster(self, cluster_id, name):
+        from .faces import FaceClusters
+        n = FaceClusters(self.db_path, self._people()).name_cluster(
+            cluster_id, name)
+        return {"tagged": n, "name": name}
+
     # ------------------------------------------------------------ jobs
     def start_job(self, kind, options):
         titles = {
@@ -494,6 +952,9 @@ class Gallery:
             "cloud_auth_google": "חיבור Google",
             "cloud_auth_microsoft": "חיבור Microsoft",
             "cluster": "אשכולות פנים מקומיים",
+            "discover": "שלב 1: איתור כל התמונות בכל המקורות",
+            "deep": "שלב 3: סריקה עמוקה בצ'אנקים ברקע",
+            "faces": "תיוג פנים ושמות (מקומי)",
         }
         with self._jobs_lock:
             if any(j.status == "running" for j in self.jobs.values()):
@@ -578,7 +1039,13 @@ class Gallery:
                                      total=n, found=n)
                 return cb
 
-            if kind == "scan_pc":
+            if kind == "discover":
+                result = self._discover(job, options)
+            elif kind == "deep":
+                result = self._deep(job, options)
+            elif kind == "faces":
+                result = self._faces_job(job, options)
+            elif kind == "scan_pc":
                 from . import computer
                 existing = index.existing_map()
                 job.say("בודק שינויים בכל המחשב מול הזיכרון "
@@ -747,7 +1214,9 @@ class Gallery:
                 people = self._people()
                 job.set_progress(phase="מאשכל פנים מקומית", done=0,
                                  total=None)
-                result_faces = people.cluster_faces(index.all(), log=job.say)
+                result_faces = people.cluster_faces(
+                    index.all(), log=job.say,
+                    allow_download=bool(options.get("allow_download")))
                 if result_faces["error"]:
                     raise ValueError(result_faces["error"])
                 result = (f"נמצאו {len(result_faces['clusters'])} אשכולות "
@@ -866,6 +1335,10 @@ def make_handler(gallery: Gallery):
                         return self._send(400, {"error": str(e)})
                 if path == "/api/settings":
                     return self._send(200, load_settings(gallery.db_path))
+                if path == "/api/plan":
+                    return self._send(200, gallery.plan_state())
+                if path == "/api/face-clusters":
+                    return self._send(200, gallery.face_clusters())
                 if path == "/api/sources":
                     return self._send(200, gallery.sources_report())
                 return self._send(404, {"error": "not found"})
@@ -883,6 +1356,34 @@ def make_handler(gallery: Gallery):
                 if parsed.path == "/api/jobs":
                     return self._send(200, gallery.start_job(
                         body.get("kind", ""), body.get("options", {})))
+                if parsed.path == "/api/approve":
+                    if not body.get("confirm"):
+                        return self._send(400, {
+                            "error": "חסר אישור מקורות מפורש"})
+                    result = gallery.approve_plan(
+                        body.get("sources", []), body.get("options", {}))
+                    return self._send(400 if result.get("error")
+                                      and not result.get("job") else 200,
+                                      result)
+                if parsed.path == "/api/name-cluster":
+                    name = (body.get("name") or "").strip()
+                    if not name or not body.get("cluster_id"):
+                        return self._send(400, {"error": "צריך אשכול ושם"})
+                    return self._send(200, gallery.name_cluster(
+                        body["cluster_id"], name))
+                if parsed.path == "/api/job/control":
+                    job = gallery.jobs.get(body.get("id", ""))
+                    if not job:
+                        return self._send(404, {"error": "no job"})
+                    action = body.get("action")
+                    if action == "pause":
+                        job.paused = True
+                    elif action == "resume":
+                        job.paused = False
+                    elif action == "cancel":
+                        job.cancelled = True
+                        job.paused = False
+                    return self._send(200, {"job": job.as_dict()})
                 if parsed.path == "/api/delete":
                     if not body.get("confirm"):
                         return self._send(400, {
@@ -1092,6 +1593,7 @@ def run_web(db_path: Path, trash_dir: Path, port=8765, open_browser=True):
     url = f"http://127.0.0.1:{port}/"
     gallery.on_shutdown = server.shutdown
     gallery.port = port
+    gallery.resume_pending()  # approved chunks continue by themselves
     print(f"גלריית התמונות פתוחה בכתובת: {url}")
     print("הכול מקומי. סגירה מהכפתור בממשק (⏻) — בלי חלון שחור.")
     if open_browser:

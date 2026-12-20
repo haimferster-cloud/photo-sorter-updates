@@ -189,6 +189,8 @@ def main(argv=None):
     p.add_argument("paths", nargs="*")
     p.add_argument("--query", default="", help="תייג את כל תוצאות החיפוש הזה")
     p.add_argument("--cluster-id", type=int, default=0)
+    p.add_argument("--allow-download", action="store_true",
+                   help="אישור הורדת מודל פנים בהרצה ראשונה")
 
     p = sub.add_parser("delete-everywhere",
                        help="מחק תמונה מכל המקורות (מחשב/טלפון/Drive/OneDrive)")
@@ -223,6 +225,42 @@ def main(argv=None):
 
     sub.add_parser("pc-folders",
                    help="הצג כוננים ותיקיות משתמש שסריקת המחשב תכלול")
+
+    p = sub.add_parser("discover",
+                       help="שלב 1: אתר את כל התמונות בכל המקורות "
+                            "(מטא-דאטה בלבד, בלי סריקה עמוקה)")
+    p.add_argument("--scope", default="all",
+                   choices=["all", "scan_pc", "phone", "cloud_drive",
+                            "cloud_onedrive", "scan_folder", "takeout"])
+    p.add_argument("--folder", default="", help="תיקייה/Takeout אם נבחר")
+    p.add_argument("--user-only", action="store_true")
+    p.add_argument("--videos", action="store_true")
+    _add_model_args(p)
+    p.add_argument("--faces", action="store_true", default=True,
+                   help="תיוג פנים בשלב העמוק (ברירת מחדל)")
+    p.add_argument("--no-faces", dest="faces", action="store_false")
+
+    p = sub.add_parser("approve",
+                       help="שלב 2+3: אשר מקורות והתחל סריקה עמוקה "
+                            "בצ'אנקים לפי עדיפות")
+    p.add_argument("--all", action="store_true", help="אשר את כל המקורות")
+    p.add_argument("--source", nargs="*", default=[],
+                   help="מקורות לאישור, למשל pc onedrive")
+    p.add_argument("--yes", action="store_true", help="אישור מפורש")
+    _add_model_args(p)
+    p.add_argument("--faces", action="store_true", default=True)
+    p.add_argument("--no-faces", dest="faces", action="store_false")
+
+    p = sub.add_parser("deep",
+                       help="המשך צ'אנקים ממתינים (אחרי סגירה/עצירה)")
+    _add_model_args(p)
+    p.add_argument("--faces", action="store_true", default=True)
+    p.add_argument("--no-faces", dest="faces", action="store_false")
+
+    p = sub.add_parser("faces",
+                       help="תיוג פנים ושמות מקומי (InsightFace/SFace)")
+    p.add_argument("--allow-download", action="store_true",
+                   help="אישור הורדת מודל פנים בהרצה ראשונה")
 
     sub.add_parser("restore", help="שחזר מהפח המקומי")
     sub.add_parser("version", help="הצג גרסה מותקנת")
@@ -550,7 +588,9 @@ def main(argv=None):
                 print(f"{person['name']}: {person['photos']} תמונות")
             return 0
         if args.action == "cluster":
-            result = people.cluster_faces(index.all())
+            result = people.cluster_faces(
+                index.all(),
+                allow_download=getattr(args, "allow_download", False))
             if result["error"]:
                 print(result["error"])
                 return 1
@@ -699,6 +739,72 @@ def main(argv=None):
         print(f"מהמחשב: {len(photos)} תמונות · {_changes_line(stats)} · "
               f"דולגו {stats['skipped_dirs']} תיקיות מערכת/מטמון")
         print(f"סה\"כ באינדקס (גלריה אחת): {index.count()} מכל המקורות")
+        return 0
+
+    if args.cmd in ("discover", "approve", "deep", "faces"):
+        import time as _time
+        from .webapp import Gallery, Job
+        gallery = Gallery(Path(args.db), Path(args.trash))
+
+        def run_sync(kind, options):
+            job = Job(kind, kind)
+            gallery.jobs[job.id] = job
+            gallery._run_job(job, options)
+            for line in job.log:
+                print(line)
+            return job
+
+        model_opts = {
+            "clip": getattr(args, "clip", False),
+            "vlm": getattr(args, "vlm", ""),
+            "model": getattr(args, "model", "auto"),
+            "device": getattr(args, "device", "auto"),
+            "faces": getattr(args, "faces", True),
+            "allow_download": getattr(args, "allow_download", False),
+        }
+        if args.cmd == "discover":
+            job = run_sync("discover", {
+                **model_opts, "scope": args.scope,
+                "folder": args.folder, "source": args.folder,
+                "user_only": args.user_only, "videos": args.videos})
+            if job.status == "done":
+                state = gallery.plan_state()
+                for src in state["plan"]["sources"]:
+                    print(f"  מקור {src['id']}: {src['count']} תמונות "
+                          f"({src['new']} חדשות, {src['changed']} שונו, "
+                          f"{src['unchanged']} ללא שינוי)")
+                print("לאישור: approve --all --yes")
+            return 0 if job.status == "done" else 1
+        if args.cmd == "faces":
+            job = run_sync("faces", model_opts)
+            return 0 if job.status == "done" else 1
+        if args.cmd == "deep":
+            job = run_sync("deep", model_opts)
+            return 0 if job.status == "done" else 1
+        # approve
+        if not args.yes:
+            print("לא אושר כלום. לאישור מקורות הוסף --yes")
+            return 0
+        state = gallery.plan_state()
+        if not state["plan"]:
+            print("אין תוכנית גילוי. קודם: discover")
+            return 1
+        sources = [s["id"] for s in state["plan"]["sources"]] \
+            if args.all else args.source
+        result = gallery.approve_plan(sources, model_opts)
+        if result.get("error") and not result.get("job"):
+            print(result["error"])
+            return 1
+        print(f"אושר: {result['queued']} תמונות לצ'אנקים, "
+              f"{result['unchanged']} ללא שינוי דולגו")
+        job_id = (result.get("job") or {}).get("id")
+        while job_id:
+            job = gallery.jobs.get(job_id)
+            if not job or job.status != "running":
+                if job:
+                    print(job.result)
+                break
+            _time.sleep(0.5)
         return 0
 
     if args.cmd == "restore":
