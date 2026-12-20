@@ -83,6 +83,8 @@
    מציגים נתיב, לא מורידים כלום. הורדה רק אם באמת לא נמצא
    ובאישור מפורש.
 
+15. **אין חלון שחור (2.2.2):** כל subprocess דרך `procutil.run_hidden/popen_hidden` בלבד (`CREATE_NO_WINDOW`). פולינג לא מריץ adb/tasklist כל שנייה (מטמון phones_state), restart עדכון חד-פעמי.
+
 ## שחרור גרסה
 
 1. שינוי + בדיקה יבשה סינתטית (ראה DEVELOPER-HE.md סעיף 4).

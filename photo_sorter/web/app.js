@@ -1118,7 +1118,7 @@ function pollJob(id) {
     }
   };
   tick();
-  jobTimer = setInterval(tick, 600);
+  jobTimer = setInterval(tick, 1500);  // 2.2.2 backoff, no 600ms hammering
 }
 $("#job-hide").onclick = () => { $("#job-panel").hidden = true; };
 

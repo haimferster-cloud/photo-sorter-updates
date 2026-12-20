@@ -46,6 +46,7 @@ import re
 import secrets
 import shutil
 import subprocess
+from .procutil import popen_hidden, run_hidden
 import time
 import zipfile
 import urllib.parse
@@ -785,7 +786,7 @@ def _install_rclone_winget(log):
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess,
                                           "CREATE_NO_WINDOW", 0)
-    proc = subprocess.run(
+    proc = run_hidden(
         [winget, "install", "--id", "Rclone.Rclone", "--exact",
          "--silent", "--accept-package-agreements",
          "--accept-source-agreements", "--disable-interactivity"],
@@ -882,7 +883,7 @@ def _run_rclone(args, timeout=300, log=None, check=True):
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess,
                                           "CREATE_NO_WINDOW", 0)
-    proc = subprocess.Popen(
+    proc = popen_hidden(
         [exe, "--config", str(RCLONE_CONFIG), *args],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         stdin=subprocess.DEVNULL, text=True, encoding="utf-8",

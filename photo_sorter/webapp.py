@@ -22,6 +22,7 @@ import mimetypes
 import os
 import secrets
 import subprocess
+from .procutil import popen_hidden, run_hidden
 import sys
 import threading
 import time
@@ -585,11 +586,11 @@ class Gallery:
         p = Path(path)
         try:
             if sys.platform.startswith("win"):
-                subprocess.Popen(["explorer", "/select,", str(p)])
+                popen_hidden(["explorer", "/select,", str(p)])
             elif sys.platform == "darwin":
-                subprocess.Popen(["open", "-R", str(p)])
+                popen_hidden(["open", "-R", str(p)])
             else:
-                subprocess.Popen(["xdg-open", str(p.parent)])
+                popen_hidden(["xdg-open", str(p.parent)])
             return {"ok": True}
         except Exception as e:
             return {"error": str(e)}
@@ -1405,7 +1406,7 @@ class Gallery:
                 if not exe:
                     job.say(f"⚠️ {ADB_MISSING_HE}")
                     return False
-                r = subprocess.run(
+                r = run_hidden(
                     [exe, "-s", serial, "pull", "-a",
                      item["remote_path"], str(path)],
                     capture_output=True, text=True, timeout=1800)
@@ -2489,7 +2490,7 @@ def open_gallery_window(url, db_path):
         profile=Path(db_path).parent/"app-profile"
         profile.mkdir(parents=True,exist_ok=True)
         try:
-            subprocess.Popen([exe,f"--app={url}",
+            popen_hidden([exe,f"--app={url}",
                 f"--user-data-dir={profile}",
                 "--window-size=1400,900","--no-first-run",
                 "--disable-extensions"],
@@ -2512,7 +2513,7 @@ def open_in_regular_chrome(url):
             if c.exists(): exe=str(c); break
     if exe:
         try:
-            subprocess.Popen([exe,url],stdout=subprocess.DEVNULL,
+            popen_hidden([exe,url],stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
             return "chrome"
         except Exception:
@@ -2556,7 +2557,7 @@ def _spawn_restart(port, db_path, trash_dir):
                                              "CREATE_NO_WINDOW", 0))
     else:
         kwargs["start_new_session"] = True
-    subprocess.Popen(cmd, **kwargs)
+    popen_hidden(cmd, **kwargs)
 
 
 def run_web(db_path: Path, trash_dir: Path, port=8765, open_browser=True,
@@ -2593,7 +2594,11 @@ def run_web(db_path: Path, trash_dir: Path, port=8765, open_browser=True,
     gallery.on_shutdown = server.shutdown
     gallery.port = port
 
+    _restart_done = threading.Event()
     def _restart():
+        if _restart_done.is_set():
+            return  # one restart only; never a spawn loop (2.2.2)
+        _restart_done.set()
         try:
             _spawn_restart(port, db_path, trash_dir)
         except Exception:

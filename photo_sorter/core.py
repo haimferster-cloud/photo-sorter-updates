@@ -13,6 +13,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+from .procutil import popen_hidden, run_hidden
 import time
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
@@ -1038,7 +1039,7 @@ def adb_pull(serial, remote_dirs, dest: Path, adb="adb"):
             return [], [ADB_MISSING_HE]
         cmd = [exe, "-s", serial, "pull", "-a", remote, str(target)]
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+            r = run_hidden(cmd, capture_output=True, text=True, timeout=3600)
             log.append(f"{remote}: {(r.stdout or r.stderr).strip().splitlines()[-1] if (r.stdout or r.stderr).strip() else 'ok'}")
         except Exception as e:
             log.append(f"{remote}: שגיאה {e}")
@@ -1061,7 +1062,7 @@ def adb_delete(serial, remote_paths, adb="adb", approved=False):
         if not exe:
             return [ADB_MISSING_HE]
         try:
-            r = subprocess.run([exe, "-s", serial, "shell", f"rm -f '{rp}'"],
+            r = run_hidden([exe, "-s", serial, "shell", f"rm -f '{rp}'"],
                                capture_output=True, text=True, timeout=60)
         except Exception:
             return [ADB_MISSING_HE]
@@ -1137,7 +1138,7 @@ def empty_windows_recycle_bin():
     """Windows only. Called only after explicit user approval."""
     if os.name != "nt":
         return "פח Windows זמין רק ב-Windows"
-    r = subprocess.run(
+    r = run_hidden(
         ["powershell", "-NoProfile", "-Command",
          "Clear-RecycleBin -Force -ErrorAction SilentlyContinue"],
         capture_output=True, text=True, timeout=120)

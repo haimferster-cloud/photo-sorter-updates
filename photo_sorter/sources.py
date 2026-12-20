@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+from .procutil import popen_hidden, run_hidden
 import sys
 from pathlib import Path
 
@@ -521,7 +522,26 @@ def parse_adb_devices(output):
     return devices
 
 
+_PHONES_CACHE = {"at": 0.0, "key": None, "value": None}
+
+
 def phones_state(adb="adb", force_search=False):
+    """Cached wrapper (2.2.2): UI polling must not spawn
+    `adb devices` every second. 8s cache; force_search bypasses."""
+    import copy as _copy
+    import time as _time
+    key = (str(adb), bool(os.environ.get("PHOTO_SORTER_ADB")))
+    now = _time.time()
+    if (not force_search and _PHONES_CACHE["value"] is not None
+            and _PHONES_CACHE["key"] == key
+            and now - _PHONES_CACHE["at"] < 8):
+        return _copy.deepcopy(_PHONES_CACHE["value"])
+    value = _phones_state_uncached(adb=adb, force_search=force_search)
+    _PHONES_CACHE.update(at=now, key=key, value=_copy.deepcopy(value))
+    return value
+
+
+def _phones_state_uncached(adb="adb", force_search=False):
     """ADB + every connected phone, for the accounts screen.
 
     Existing ADB first (2.0.0 search); installing is offered only
@@ -541,7 +561,7 @@ def phones_state(adb="adb", force_search=False):
     devices, error = [], ""
     if exe:
         try:
-            proc = subprocess.run([exe, "devices", "-l"],
+            proc = run_hidden([exe, "devices", "-l"],
                                   capture_output=True, text=True,
                                   timeout=30)
             devices = parse_adb_devices(proc.stdout)
@@ -621,7 +641,7 @@ def adb_connect_wifi(address, pair_address="", pair_code="",
         raise ValueError(ADB_MISSING_HE)
     log = []
     if pair_code:
-        proc = subprocess.run([exe, "pair", pair_address, pair_code],
+        proc = run_hidden([exe, "pair", pair_address, pair_code],
                               capture_output=True, text=True,
                               timeout=60)
         out = (proc.stdout or proc.stderr or "").strip()
@@ -631,7 +651,7 @@ def adb_connect_wifi(address, pair_address="", pair_code="",
                              " — בדוק שהקוד והכתובת מהמסך הנוכחי "
                              "בטלפון ושהרשת אותה רשת.")
         log.append("הצימוד עם הטלפון הצליח.")
-    proc = subprocess.run([exe, "connect", address],
+    proc = run_hidden([exe, "connect", address],
                           capture_output=True, text=True, timeout=60)
     out = (proc.stdout or proc.stderr or "").strip()
     if "connected to" not in out.lower() and \
@@ -651,7 +671,7 @@ def _adb(serial, args, adb="adb", timeout=120):
     if not exe:
         raise FileNotFoundError(ADB_MISSING_HE)
     cmd = [exe] + (["-s", serial] if serial else []) + args
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    return run_hidden(cmd, capture_output=True, text=True, timeout=timeout)
 
 
 def adb_phone_inventory(serial, adb="adb", full=True, include_videos=False,

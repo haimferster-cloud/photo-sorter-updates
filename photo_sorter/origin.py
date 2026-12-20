@@ -42,6 +42,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from .procutil import popen_hidden, run_hidden
 import time
 from pathlib import Path
 
@@ -136,7 +137,7 @@ def _running_processes():
     if os.name != "nt":
         return set()
     try:
-        out = subprocess.run(["tasklist", "/fo", "csv", "/nh"],
+        out = run_hidden(["tasklist", "/fo", "csv", "/nh"],
                              capture_output=True, text=True,
                              timeout=20).stdout
         names = set()

@@ -144,14 +144,15 @@ def run_gui(db_path: Path, trash_dir: Path):
     def open_photo(path):
         import os
         import subprocess
+        from .procutil import run_hidden
         import sys
         try:
             if sys.platform.startswith("win"):
                 os.startfile(path)  # noqa: S606 - user's own file
             elif sys.platform == "darwin":
-                subprocess.run(["open", path])
+                run_hidden(["open", path])
             else:
-                subprocess.run(["xdg-open", path])
+                run_hidden(["xdg-open", path])
         except Exception as e:
             messagebox.showerror("פתיחה", str(e))
 

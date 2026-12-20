@@ -18,6 +18,7 @@ import importlib.util
 import json
 import sqlite3
 import subprocess
+from .procutil import popen_hidden, run_hidden
 import sys
 import time
 import urllib.request
@@ -229,7 +230,7 @@ def install_engine(engine_id, log=print, allow_download=True):
         cmd = [sys.executable, "-m", "pip", "install", "--upgrade",
                *entry["packages"]]
         log("מתקין: " + " ".join(entry["packages"]) + " ...")
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+        proc = popen_hidden(cmd, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True,
                                 encoding="utf-8", errors="replace")
         for line in proc.stdout:

@@ -617,3 +617,9 @@ placeholder ב-`stat`. שום קובץ ענן לא נפתח לצורך סיוו�
 - בדיקה יבשה 2.2.1: ADB מדומה (/sdcard 0+שגיאה → fallback
   מוצא), תוכנית טובה + איתור טלפון ריק (נשמרת+סיבה), scope
   לא מוכר, חשבון OneDrive ריק, approve ריק נדחה.
+
+## 2.2.2 — אין חלון שחור, אין לולאות
+
+- `photo_sorter/procutil.py`: `run_hidden`/`popen_hidden` — הדרך היחידה להריץ subprocess. ב-Windows: `CREATE_NO_WINDOW` + `STARTUPINFO` מוסתר + stdin DEVNULL. אסור `subprocess.run/Popen` ישיר מחוץ ל-procutil (adb/rclone/tasklist/pip/PowerShell הבהבו קונסול תחת pythonw).
+- `sources.phones_state` במטמון 8 שניות (force_search עוקף) — פולינג UI לא מריץ `adb devices` כל שנייה. פולינג משימה ב-JS: 1.5 שניות.
+- restart עדכון: `threading.Event` חד-פעמי ב-`run_web._restart`; קריאה חוזרת לא מפעילה שרת נוסף.
