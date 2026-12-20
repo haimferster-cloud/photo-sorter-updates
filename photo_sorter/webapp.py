@@ -864,6 +864,8 @@ def make_handler(gallery: Gallery):
                         return self._send(200, updater.check_update())
                     except Exception as e:
                         return self._send(400, {"error": str(e)})
+                if path == "/api/settings":
+                    return self._send(200, load_settings(gallery.db_path))
                 if path == "/api/sources":
                     return self._send(200, gallery.sources_report())
                 return self._send(404, {"error": "not found"})
@@ -925,6 +927,21 @@ def make_handler(gallery: Gallery):
                         threading.Timer(0.3, gallery.on_shutdown).start()
                     return self._send(200, {"ok": True,
                                             "bye": "להתראות, חיים המלך 👑"})
+                if parsed.path == "/api/settings":
+                    return self._send(200, save_settings(
+                        gallery.db_path,
+                        {"allow_extension_control":
+                         bool(body.get("allow_extension_control"))}))
+                if parsed.path == "/api/open-in-chrome":
+                    if not load_settings(gallery.db_path)[
+                            "allow_extension_control"]:
+                        return self._send(403, {"error":
+                            "שליטת תוסף כבויה. הדלק אותה בהגדרות "
+                            "בסרגל הצד כדי לפתוח בכרום רגיל."})
+                    port = getattr(gallery, "port", 8765)
+                    how = open_in_regular_chrome(
+                        f"http://127.0.0.1:{port}/")
+                    return self._send(200, {"ok": True, "how": how})
                 if parsed.path == "/api/restore":
                     return self._send(200, gallery.restore())
                 if parsed.path == "/api/reveal":
@@ -958,6 +975,83 @@ def _setup_file_log(db_path: Path):
         return None
 
 
+
+# ------------------------------------------------------- window / settings
+def _settings_path(db_path):
+    return Path(db_path).parent / "settings.json"
+
+def load_settings(db_path):
+    """User settings in ~/.photo_sorter/settings.json.
+    allow_extension_control defaults OFF: the gallery then opens in its
+    own app window with a dedicated browser profile, so regular Chrome
+    extensions cannot see or control the page."""
+    try:
+        data=json.loads(_settings_path(db_path).read_text(encoding="utf-8"))
+    except Exception:
+        data={}
+    return {"allow_extension_control": bool(data.get("allow_extension_control"))}
+
+def save_settings(db_path, settings):
+    p=_settings_path(db_path); p.parent.mkdir(parents=True,exist_ok=True)
+    cur=load_settings(db_path); cur.update(settings)
+    p.write_text(json.dumps(cur,ensure_ascii=False,indent=2),encoding="utf-8")
+    return cur
+
+def _find_chromium():
+    """Edge first (always on Windows), then Chrome. Returns exe or None."""
+    import os, shutil
+    cands=[]
+    for env in ("ProgramFiles(x86)","ProgramFiles","LOCALAPPDATA"):
+        base=os.environ.get(env)
+        if base:
+            cands += [Path(base)/"Microsoft/Edge/Application/msedge.exe",
+                      Path(base)/"Google/Chrome/Application/chrome.exe"]
+    for name in ("msedge","chrome","google-chrome","chromium"):
+        found=shutil.which(name)
+        if found: cands.append(Path(found))
+    for c in cands:
+        if c.exists(): return str(c)
+    return None
+
+def open_gallery_window(url, db_path):
+    """Open in a separate app window (no tabs/address bar, own profile
+    and taskbar icon) via Edge/Chrome --app mode. Fallback: browser."""
+    exe=_find_chromium()
+    if exe:
+        import subprocess
+        profile=Path(db_path).parent/"app-profile"
+        profile.mkdir(parents=True,exist_ok=True)
+        try:
+            subprocess.Popen([exe,f"--app={url}",
+                f"--user-data-dir={profile}",
+                "--window-size=1400,900","--no-first-run",
+                "--disable-extensions"],
+                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            return "app-window"
+        except Exception:
+            pass
+    webbrowser.open(url); return "browser"
+
+def open_in_regular_chrome(url):
+    """Open in the user's regular Chrome profile, where his extensions
+    (e.g. Muse / other tools) live and can control the page.
+    Only called when allow_extension_control is ON."""
+    import os, subprocess
+    exe=None
+    for env in ("ProgramFiles","ProgramFiles(x86)","LOCALAPPDATA"):
+        base=os.environ.get(env)
+        if base:
+            c=Path(base)/"Google/Chrome/Application/chrome.exe"
+            if c.exists(): exe=str(c); break
+    if exe:
+        try:
+            subprocess.Popen([exe,url],stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+            return "chrome"
+        except Exception:
+            pass
+    webbrowser.open(url); return "browser"
+
 def _already_running(port):
     """True if our gallery already serves on this port (double-click
     on the desktop icon should just reopen the browser tab, not start
@@ -976,9 +1070,12 @@ def run_web(db_path: Path, trash_dir: Path, port=8765, open_browser=True):
     _setup_file_log(db_path)
     url = f"http://127.0.0.1:{port}/"
     if _already_running(port):
-        print(f"הגלריה כבר רצה: {url} — פותח דפדפן בלבד")
+        print(f"הגלריה כבר רצה: {url} — פותח חלון בלבד")
         if open_browser:
-            webbrowser.open(url)
+            if load_settings(db_path)["allow_extension_control"]:
+                open_in_regular_chrome(url)
+            else:
+                open_gallery_window(url, db_path)
         return
     gallery = Gallery(db_path, trash_dir)
     server = None
@@ -994,10 +1091,16 @@ def run_web(db_path: Path, trash_dir: Path, port=8765, open_browser=True):
         raise RuntimeError("לא נמצא פורט פנוי לשרת המקומי")
     url = f"http://127.0.0.1:{port}/"
     gallery.on_shutdown = server.shutdown
+    gallery.port = port
     print(f"גלריית התמונות פתוחה בכתובת: {url}")
     print("הכול מקומי. סגירה מהכפתור בממשק (⏻) — בלי חלון שחור.")
     if open_browser:
-        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+        def _open():
+            if load_settings(db_path)["allow_extension_control"]:
+                open_in_regular_chrome(url)
+            else:
+                open_gallery_window(url, db_path)
+        threading.Timer(0.6, _open).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -720,3 +720,28 @@ showVersion();
 resetUiState();
 load();
 resumeActiveJob();
+
+/* ---------------------------------- extension control setting */
+async function initExtensionSetting() {
+  try {
+    const s = await api("/api/settings");
+    $("#allow-extension").checked = !!s.allow_extension_control;
+    $("#open-chrome-btn").hidden = !s.allow_extension_control;
+  } catch (e) { /* older server: leave off */ }
+}
+$("#allow-extension").onchange = async (e) => {
+  const on = e.target.checked;
+  try {
+    await api("/api/settings", {method: "POST",
+      body: JSON.stringify({allow_extension_control: on})});
+    $("#open-chrome-btn").hidden = !on;
+    toast(on ? "שליטת תוסף דלוקה: אפשר לפתוח בכרום רגיל כדי ש-Muse או כלים אחרים ישלטו בדף"
+             : "שליטת תוסף כבויה: הגלריה בחלון נפרד, תוספים לא רואים אותה");
+  } catch (err) { e.target.checked = !on; toast(err.message, "error"); }
+};
+$("#open-chrome-btn").onclick = async () => {
+  try { await api("/api/open-in-chrome", {method: "POST", body: "{}"});
+        toast("נפתח בכרום רגיל, עם התוספים שלך"); }
+  catch (err) { toast(err.message, "error"); }
+};
+initExtensionSetting();
