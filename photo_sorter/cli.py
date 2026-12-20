@@ -6,6 +6,7 @@ from pathlib import Path
 from .core import (Index, LocalClipTagger, adb_delete, adb_devices, adb_pull,
                    delete_files, delete_recommendations, duplicate_groups,
                    empty_windows_recycle_bin, is_software_photo,
+                   parse_cloud_source,
                    restore_trash, scan_files, scan_folder, search,
                    semantic_search, translate_query)
 from .categories import CATEGORIES
@@ -169,7 +170,9 @@ def main(argv=None):
 
     p = sub.add_parser("adb-pull-all",
                        help="משוך את כל התמונות מהטלפון, כל תיקייה ב-/sdcard")
-    p.add_argument("--serial", default="")
+    p.add_argument("--serial", default="",
+                   help="טלפון ספציפי לפי serial (ברירת מחדל: "
+                        "כל הטלפונים המוכנים, כל אחד בנפרד)")
     p.add_argument("--dest", default=str(DEFAULT_HOME / "phone_mirror"))
     p.add_argument("--videos", action="store_true")
     p.add_argument("--no-scan", action="store_true", help="רק משוך, בלי לתייג")
@@ -182,17 +185,27 @@ def main(argv=None):
                    choices=["google", "microsoft", "dropbox"])
     p.add_argument("--advanced", action="store_true",
                    help="חיבור עם Client ID אישי מ-cloud.json")
+    p.add_argument("--add", action="store_true",
+                   help="הוסף חשבון נוסף של אותו שירות (במקביל לקיים)")
+    p.add_argument("--account", default="",
+                   help="חבר מחדש חשבון ספציפי לפי id מ-cloud-accounts")
     sub.add_parser("cloud-accounts",
                    help="מסך חשבונות ענן: סטטוס, חשבון, הרשאות")
-    p = sub.add_parser("cloud-disconnect", help="נתק חשבון ענן מקומית")
+    p = sub.add_parser("cloud-disconnect",
+                       help="נתק חשבון ענן אחד מקומית (אחרים לא נגעו)")
     p.add_argument("service",
                    choices=["google", "microsoft", "dropbox"])
+    p.add_argument("--account", default="",
+                   help="id של החשבון לניתוק (ברירת מחדל: הראשון)")
 
     p = sub.add_parser("cloud-scan",
                        help="סרוק Drive / OneDrive / Dropbox / Photos (מוגבל)")
     p.add_argument("service",
                    choices=["drive", "onedrive", "dropbox", "photos"])
     p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--account", default="",
+                   help="סרוק רק חשבון ספציפי לפי id (ברירת מחדל: "
+                        "כל החשבונות המחוברים, כל אחד בנפרד)")
     _add_model_args(p)
 
     p = sub.add_parser("takeout", help="ייבא Google Takeout (כל ספריית Google Photos)")
@@ -265,7 +278,8 @@ def main(argv=None):
                    help="מקורות לאישור, למשל pc onedrive")
     p.add_argument("--yes", action="store_true", help="אישור מפורש")
     p.add_argument("--cloud", nargs="*", default=[],
-                   help="אישור נפרד למקור ענן (google-drive/onedrive/dropbox): "
+                   help="אישור נפרד למקור ענן/חשבון "
+                        "(onedrive, onedrive:acct-..., google-drive:acct-...): "
                         "הסריקה העמוקה תוריד חדשות/שונות דרך ה-API")
     _add_model_args(p)
     p.add_argument("--faces", action="store_true", default=True)
@@ -388,22 +402,36 @@ def main(argv=None):
         return 0
 
     if args.cmd == "adb-list":
-        from .sources import adb_status
-        adb = adb_status()
+        from .sources import phones_state
+        phones = phones_state()
+        adb = phones["adb"]
         if adb["found"]:
-            print(f"ADB קיים במחשב: {adb['path']} ({adb['source']})")
+            print(f"✅ ADB קיים במחשב: {adb['path']} ({adb['source']}) "
+                  "— לא הורד כלום")
         else:
-            print("לא נמצא ADB בכל המחשב (נבדקו: "
-                  + ", ".join(adb["searched"]) + ")")
-        devices, err = adb_devices()
-        print(err or ("טלפונים: " + ", ".join(devices) if devices else "לא נמצא טלפון ב-ADB"))
+            print("○ לא נמצא ADB בכל המחשב (נבדקו: "
+                  + ", ".join(adb["searched"]) + ") — התקנה "
+                  "בלחיצה אחת ממסך החשבונות בגלריה, רק באישורך.")
+        print(phones["summary"])
+        for dev in phones["devices"]:
+            print(f"📱 {dev['label']} ({dev['serial']}, "
+                  f"{dev['connection']}): {dev['state_label']}")
+            print(f"   {dev['action']}")
+        if not phones["devices"]:
+            print("מה לעשות:")
+            for step in phones["instructions"]:
+                print(f"  - {step}")
         return 0
 
     if args.cmd == "adb-pull":
         devices, err = adb_devices()
+        if not args.serial and len(devices) > 1:
+            print("מחוברים כמה טלפונים — ציין --serial כדי לא "
+                  "לערבב: " + ", ".join(devices))
+            return 1
         serial = args.serial or (devices[0] if devices else "")
         if not serial:
-            print(err or "לא נמצא טלפון. חבר ב-USB, הפעל USB debugging, ובדוק: adb devices")
+            print(err or "לא נמצא טלפון. חבר ב-USB, הפעל USB debugging, ובדוק: adb-list")
             return 1
         files, log = adb_pull(serial, args.remote, Path(args.dest))
         for line in log:
@@ -411,7 +439,8 @@ def main(argv=None):
         print(f"נמשכו {len(files)} קבצים ל-{args.dest}")
         if args.scan:
             stats = {}
-            photos = scan_folder(Path(args.dest), source=f"adb:{serial}",
+            photos = scan_folder(Path(args.dest) / serial,
+                                 source=f"adb:{serial}",
                                  existing=index.existing_map(),
                                  stats_out=stats, complete=False)
             index.upsert_many(photos)
@@ -489,6 +518,11 @@ def main(argv=None):
 
     if args.cmd == "adb-delete":
         devices, err = adb_devices()
+        if not args.serial and len(devices) > 1:
+            print("מחוברים כמה טלפונים — מחיקה חייבת --serial "
+                  "ספציפי כדי לא למחוק מהטלפון הלא נכון: "
+                  + ", ".join(devices))
+            return 1
         serial = args.serial or (devices[0] if devices else "")
         if not serial:
             print(err or "לא נמצא טלפון ב-ADB")
@@ -549,6 +583,12 @@ def main(argv=None):
                 print(f"    ראיה: {e}")
             for w in o["warnings"]:
                 print(f"    ⚠️ {w}")
+        from .sources import phones_state
+        phones = phones_state()
+        print(f"\n📱 טלפונים: {phones['summary']}")
+        for dev in phones["devices"]:
+            print(f"  📱 {dev['label']} ({dev['serial']}): "
+                  f"{dev['state_label']} — {dev['action']}")
         if serial:
             print(f"\nאפליקציות גיבוי/סנכרון בטלפון {serial}:")
             for app in report["phone_apps"]:
@@ -563,48 +603,82 @@ def main(argv=None):
         return 0
 
     if args.cmd == "adb-pull-all":
-        from .sources import adb_pull_all
-        devices, err = adb_devices()
-        serial = args.serial or (devices[0] if devices else "")
-        if not serial:
-            print(err or "לא נמצא טלפון. חבר USB, הפעל USB debugging: adb devices")
+        from .sources import adb_pull_all, phones_state
+        phones = phones_state()
+        ready = [d for d in phones["devices"] if d["ready"]
+                 and (not args.serial
+                      or d["serial"] == args.serial)]
+        if not ready:
+            print(phones["summary"])
+            for dev in phones["devices"]:
+                print(f"📱 {dev['label']} ({dev['serial']}): "
+                      f"{dev['state_label']} — {dev['action']}")
             return 1
-        pull_stats = {}
-        paths, remote_map = adb_pull_all(
-            serial, Path(args.dest), include_videos=args.videos,
-            stats_out=pull_stats,
-            progress=lambda i, n: print(f"\r  בודק שינויים {i}/{n}", end=""))
-        print()
-        if not args.no_scan:
-            stats = {}
-            photos = scan_files(paths, source=f"adb:{serial}",
-                                remote_map=remote_map,
-                                existing=index.existing_map(),
-                                stats_out=stats,
-                                complete=bool(pull_stats.get("complete")),
-                                progress=lambda i, n: print(f"\r  בודק מול הזיכרון {i}/{n}", end=""))
+        for dev in ready:
+            serial = dev["serial"]
+            print(f"📱 {dev['label']} ({serial})")
+            pull_stats = {}
+            paths, remote_map = adb_pull_all(
+                serial, Path(args.dest),
+                include_videos=args.videos,
+                stats_out=pull_stats,
+                progress=lambda i, n: print(
+                    f"\r  בודק שינויים {i}/{n}", end=""))
             print()
-            print(_changes_line(stats))
-            _tag_and_store(index, photos, _make_tagger(args), stats=stats)
-            print(f"באינדקס: {index.count()} תמונות מכל המקורות")
+            if not args.no_scan:
+                stats = {}
+                photos = scan_files(
+                    paths, source=f"adb:{serial}",
+                    remote_map=remote_map,
+                    existing=index.existing_map(),
+                    stats_out=stats,
+                    complete=bool(pull_stats.get("complete")),
+                    progress=lambda i, n: print(
+                        f"\r  בודק מול הזיכרון {i}/{n}", end=""))
+                print()
+                print(_changes_line(stats))
+                _tag_and_store(index, photos,
+                               _make_tagger(args), stats=stats)
+        print(f"באינדקס: {index.count()} תמונות מכל המקורות")
         return 0
 
     if args.cmd == "cloud-accounts":
         from . import cloud
+        from .sources import phones_state
+        phones = phones_state()
+        adb = phones["adb"]
+        print(f"📱 טלפונים: {phones['summary']}")
+        print("   ADB: " + (f"קיים {adb['path']} ({adb['source']})"
+                            if adb["found"] else "לא נמצא במחשב"))
+        for dev in phones["devices"]:
+            print(f"   📱 {dev['label']} ({dev['serial']}): "
+                  f"{dev['state_label']}")
         for prov in cloud.accounts_state()["providers"]:
             status = ("מחובר" if prov["connected"] else
                       "ידני / אין API" if prov["manual"] else "לא מחובר")
-            who = prov["account_email"] or prov["account_name"]
             print(f"{prov['icon']} {prov['name']}: {status}"
-                  + (f" · {who}" if who else "")
+                  + (f" ({prov['accounts_count']} חשבון/ות)"
+                     if prov["connected"] else "")
                   + f"\n   {prov['read_label']}")
             print(f"   {prov['delete_label']}")
+            for acct in prov.get("accounts", []):
+                print(f"   👤 {acct['display_name']}"
+                      + (f" · {acct['email']}" if acct["email"]
+                         and acct["email"] != acct["display_name"]
+                         else "")
+                      + f" · id={acct['id']} · מקור={acct['source_id']}"
+                      + f" · {'מחובר' if acct['connected'] else 'לא מחובר'}"
+                      + (f" · {acct['method']}" if acct["method"]
+                         else ""))
         return 0
 
     if args.cmd == "cloud-disconnect":
         from . import cloud
-        cloud.disconnect(args.service)
-        print(f"נותק מקומית: {args.service}. תמונות הענן לא נגעו.")
+        result = cloud.disconnect(args.service,
+                                  args.account or None)
+        print(f"נותק מקומית: {args.service} "
+              f"({result['account_id']}). חשבונות אחרים ותמונות "
+              "הענן לא נגעו.")
         return 0
 
     if args.cmd == "cloud-auth":
@@ -612,8 +686,11 @@ def main(argv=None):
         try:
             account = cloud.connect(
                 args.service,
-                mode="advanced" if args.advanced else "regular")
-            who = account.get("email") or account.get("name") or ""
+                mode="advanced" if args.advanced else "regular",
+                account_id=args.account or None, add=args.add)
+            who = account.get("email") or \
+                account.get("display_name") or \
+                account.get("name") or ""
             nxt = {"google": "drive", "microsoft": "onedrive",
                    "dropbox": "dropbox"}[args.service]
             print(f"מחובר ל-{args.service}"
@@ -628,33 +705,42 @@ def main(argv=None):
         from . import cloud
         try:
             if args.service == "photos":
-                items = cloud.photos_list_app_created()
+                items = cloud.photos_list_app_created(
+                    account_id=args.account or "main")
                 for item in items[:20]:
                     print(item.get("filename"), item.get("id"))
                 print("לספרייה המלאה: הורד Google Takeout והרץ takeout <zip>")
                 return 0
-            mirror_stats = {}
-            if args.service == "drive":
-                paths, id_map = cloud.drive_mirror(
-                    limit=args.limit, stats_out=mirror_stats)
-                source = "google-drive"
-            elif args.service == "dropbox":
-                paths, id_map = cloud.dropbox_mirror(
-                    limit=args.limit, stats_out=mirror_stats)
-                source = "dropbox"
-            else:
-                paths, id_map = cloud.onedrive_mirror(
-                    limit=args.limit, stats_out=mirror_stats)
-                source = "onedrive"
+            service = {"drive": "google", "onedrive": "microsoft",
+                       "dropbox": "dropbox"}[args.service]
+            accounts = cloud.connected_accounts(service)
+            if args.account:
+                accounts = [a for a in accounts
+                            if a["id"] == args.account]
+            if not accounts:
+                print(f"לא מחובר חשבון {cloud.SERVICE_LABELS[service]}"
+                      " — חבר במסך החשבונות או cloud-auth "
+                      f"{service} (אפשר כמה במקביל: --add)")
+                return 1
+            for account in accounts:
+                print(f"☁️ {cloud.source_label(account['source_id'])}")
+                mirror_stats = {}
+                paths, id_map = cloud.mirror_account(
+                    service, account["id"], limit=args.limit,
+                    stats_out=mirror_stats)
+                stats = {}
+                photos = scan_files(
+                    paths, source=account["source_id"],
+                    cloud_map=id_map,
+                    existing=index.existing_map(),
+                    stats_out=stats,
+                    complete=bool(mirror_stats.get("complete")))
+                print(_changes_line(stats))
+                _tag_and_store(index, photos,
+                               _make_tagger(args), stats=stats)
         except Exception as e:
             print(e)
             return 1
-        stats = {}
-        photos = scan_files(paths, source=source, cloud_map=id_map,
-                            existing=index.existing_map(), stats_out=stats,
-                            complete=bool(mirror_stats.get("complete")))
-        print(_changes_line(stats))
-        _tag_and_store(index, photos, _make_tagger(args), stats=stats)
         print(f"באינדקס: {index.count()} תמונות מכל המקורות")
         return 0
 
@@ -751,13 +837,13 @@ def main(argv=None):
                 serial = p.source.split(":", 1)[1]
                 for line in adb_delete(serial, [p.remote_path], approved=True):
                     print(line)
-            if p.effective_source() == "google-drive" and p.cloud_id:
-                print(cloud.drive_delete(p.cloud_id, approved=True,
-                                         permanent=args.permanent))
-            elif p.effective_source() == "onedrive" and p.cloud_id:
-                print(cloud.onedrive_delete(p.cloud_id, approved=True))
-            elif p.effective_source() == "dropbox" and p.cloud_id:
-                print(cloud.dropbox_delete(p.cloud_id, approved=True))
+            service, account_id = parse_cloud_source(
+                p.effective_source())
+            if service and p.cloud_id:
+                print(cloud.delete_copy(
+                    service, p.cloud_id, approved=True,
+                    account_id=account_id,
+                    permanent=args.permanent))
             elif p.synced_source():
                 print(f"{p.effective_source()}: עותק בתיקייה מסונכרנת — "
                       f"מחיקת הקובץ המקומי תתפשט לענן: {p.path}")

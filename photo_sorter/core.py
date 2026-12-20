@@ -37,6 +37,43 @@ SYNCED_SOURCE_LABELS = {
     "samsung": "☁️ Samsung (מסונכרן)",
 }
 
+# 2.2.0 multi-account cloud sources. The FIRST account of each
+# service keeps the legacy source id ("onedrive" / "google-drive" /
+# "dropbox") so an existing index, mirror and connection migrate
+# untouched; every additional account is its own source
+# ("onedrive:acct-xxxxxx"), so copies, approval, missing-marking
+# and deletion never mix between accounts of the same service.
+CLOUD_SOURCE_BASES = {"google": "google-drive",
+                      "microsoft": "onedrive",
+                      "dropbox": "dropbox"}
+CLOUD_SERVICE_BY_SOURCE = {v: k for k, v in CLOUD_SOURCE_BASES.items()}
+MAIN_CLOUD_ACCOUNT = "main"
+
+
+def cloud_source_id(service, account_id=MAIN_CLOUD_ACCOUNT):
+    base = CLOUD_SOURCE_BASES[service]
+    if not account_id or account_id == MAIN_CLOUD_ACCOUNT:
+        return base
+    return f"{base}:{account_id}"
+
+
+def parse_cloud_source(source):
+    """(service, account_id) for a cloud-API source, else (None, '').
+
+    "onedrive" -> ("microsoft", "main")  (legacy first account)
+    "onedrive:acct-a1b2c3" -> ("microsoft", "acct-a1b2c3")"""
+    source = str(source or "")
+    if source in CLOUD_SERVICE_BY_SOURCE:
+        return CLOUD_SERVICE_BY_SOURCE[source], MAIN_CLOUD_ACCOUNT
+    base, sep, account_id = source.partition(":")
+    if sep and base in CLOUD_SERVICE_BY_SOURCE and account_id:
+        return CLOUD_SERVICE_BY_SOURCE[base], account_id
+    return None, ""
+
+
+def is_cloud_source(source):
+    return parse_cloud_source(source)[0] is not None
+
 
 def _path_parts(path) -> list:
     """Lowercased path segments, Windows or POSIX separators."""
@@ -164,7 +201,7 @@ class Photo:
     height: int = 0
     blur_score: float = -1.0  # lower = blurrier; -1 = unknown
     tags: list = field(default_factory=list)       # [{"tag":..,"score":..,"source":..}]
-    source: str = "folder"   # folder | adb:<serial> | google-drive | onedrive | takeout
+    source: str = "folder"   # folder | adb:<serial> | onedrive[:acct-..] | google-drive[:..] | dropbox[:..] | takeout
     remote_path: str = ""    # path on phone (ADB) for delete-everywhere
     cloud_id: str = ""       # Drive / OneDrive file id
     caption: str = ""        # local VLM description (searchable)
@@ -962,22 +999,29 @@ def semantic_search(photos, embeddings, query_vector, top=100, min_score=0.18):
 
 # ---------------------------------------------------------------- ADB
 def adb_devices(adb="adb"):
-    """([], clear Hebrew reason) when ADB/phone is unavailable.
-    Missing ADB must never crash or stop a scan (1.9.1)."""
-    from .sources import ADB_MISSING_HE, find_adb
-    exe = find_adb(adb)
-    if not exe:
-        return [], ADB_MISSING_HE
+    """([ready serials], clear Hebrew reason) for ALL phones.
+
+    2.2.0: several phones at once, each its own adb:<serial>
+    source. Only state "device" is ready; unauthorized/offline
+    phones are reported with what to do (sources.phones_state),
+    never silently hidden. Missing ADB must never crash or stop
+    a scan (1.9.1)."""
+    from .sources import ADB_MISSING_HE, phones_state
     try:
-        out = subprocess.run([exe, "devices"], capture_output=True, text=True, timeout=30)
+        state = phones_state(adb=adb)
     except Exception:
         return [], ADB_MISSING_HE
-    devices = []
-    for line in out.stdout.splitlines()[1:]:
-        parts = line.split()
-        if len(parts) >= 2 and parts[1] == "device":
-            devices.append(parts[0])
-    return devices, ""
+    if not state["adb"]["found"]:
+        return [], ADB_MISSING_HE
+    ready = [d["serial"] for d in state["devices"] if d["ready"]]
+    if ready:
+        return ready, ""
+    waiting = [d for d in state["devices"] if not d["ready"]]
+    if waiting:
+        return [], " · ".join(
+            f"{d['label']}: {d['state_label']} — {d['action']}"
+            for d in waiting)
+    return [], ""
 
 
 def adb_pull(serial, remote_dirs, dest: Path, adb="adb"):
@@ -1021,7 +1065,7 @@ def adb_delete(serial, remote_paths, adb="adb", approved=False):
                                capture_output=True, text=True, timeout=60)
         except Exception:
             return [ADB_MISSING_HE]
-        log.append(f"{rp}: {'נמחק' if r.returncode == 0 else r.stderr.strip()}")
+        log.append(f"טלפון {serial} · {rp}: {'נמחק' if r.returncode == 0 else r.stderr.strip()}")
     return log
 
 

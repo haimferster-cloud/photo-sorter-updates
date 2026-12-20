@@ -569,3 +569,13 @@ input[type="checkbox"]{width:19px;height:19px;accent-color:var(--accent1);flex:n
 .cloud-advanced summary{cursor:pointer;font-weight:700}
 .cloud-adb{line-height:1.6;border-radius:12px;padding:11px 13px;margin:12px 0;
   background:rgba(59,130,246,.12);word-break:break-all}
+
+/* 2.2.0 multi-account + phones */
+.cloud-accounts-list{display:grid;gap:8px;margin:10px 0}
+.cloud-account-row{border:1px solid var(--line);border-radius:12px;
+  padding:10px 12px;display:flex;gap:10px;flex-wrap:wrap;
+  align-items:center;justify-content:space-between}
+.cloud-account-main{line-height:1.55}
+.cloud-account-sub{color:var(--muted);font-size:13px}
+.cloud-account-row .cloud-actions{margin-top:0}
+.phones-card{border-color:rgba(59,130,246,.55)}

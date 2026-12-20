@@ -404,6 +404,247 @@ def install_platform_tools(log=print):
     return adb
 
 
+
+# ------------------------------------------------- phones 2.2.0
+# Several phones at once: every phone is its own source
+# adb:<serial> with its own mirror folder, so scan/approval/
+# missing/deletion never mix between phones. The accounts screen
+# shows ADB itself (existing-first search, 2.0.0), every connected
+# phone with its real state (device / unauthorized / offline /
+# ...), and in Hebrew what to do for each state.
+PHONE_STATE_LABELS = {
+    "device": "✅ מחובר ומוכן לסריקה",
+    "unauthorized": "🔐 מחובר אבל לא אושר בטלפון (unauthorized)",
+    "offline": "⚠️ לא מגיב (offline)",
+    "recovery": "⚠️ במצב recovery — לא לסריקה",
+    "bootloader": "⚠️ במצב bootloader — לא לסריקה",
+    "sideload": "⚠️ במצב sideload — לא לסריקה",
+    "authorizing": "🔐 מחכה לאישור בטלפון…",
+    "connecting": "⏳ מתחבר…",
+}
+PHONE_STATE_ACTIONS = {
+    "device": "אפשר לסרוק את הטלפון הזה בנפרד, או את כל "
+              "הטלפונים יחד — כל אחד מקור נפרד.",
+    "unauthorized": "פתח את מסך הטלפון ואשר את חלון ה-RSA "
+                    "(\"Allow USB debugging\"), סמן \"Always allow "
+                    "from this computer\" אם מוצע, ואז לחץ בדוק שוב. "
+                    "אם החלון לא קופץ: נתק וחבר USB, או בטלפון "
+                    "אפשרויות מפתחים → Revoke USB debugging "
+                    "authorizations וחבר שוב.",
+    "offline": "נתק וחבר את כבל ה-USB (נסה כבל/יציאה אחרים, "
+               "הטלפון פתוח), או חבר מחדש ב-Wi-Fi ADB למטה, "
+               "ואז לחץ בדוק שוב.",
+    "recovery": "הפעל את הטלפון רגיל (לא recovery) וחבר שוב.",
+    "bootloader": "הפעל את הטלפון רגיל (לא bootloader) וחבר שוב.",
+    "sideload": "הפעל את הטלפון רגיל וחבר שוב.",
+    "authorizing": "אשר את חלון ה-RSA בטלפון ואז לחץ בדוק שוב.",
+    "connecting": "חכה רגע ולחץ בדוק שוב.",
+}
+PHONE_INSTRUCTIONS = [
+    "בטלפון: הגדרות → אודות הטלפון → לחץ 7 פעמים על מספר "
+    "הגרסה (Build number) כדי לפתוח אפשרויות מפתחים.",
+    "הגדרות → אפשרויות מפתחים → הפעל USB debugging "
+    "(ניפוי באגים ב-USB).",
+    "חבר את הטלפון למחשב בכבל USB, פתח את נעילת המסך, ובחר "
+    "בטלפון מצב העברת קבצים (File transfer) אם נשאלת.",
+    "אשר בטלפון את חלון ה-RSA: Allow USB debugging "
+    "(אפשר תמיד מהמחשב הזה), ואז לחץ כאן בדוק שוב.",
+    "כמה טלפונים במקביל: חבר את כולם — כל טלפון מופיע כאן "
+    "בנפרד לפי שם/מספר סידורי, נסרק כמקור נפרד, ומחיקה "
+    "מהטלפון הולכת רק לטלפון של העותק.",
+    "Wi-Fi ADB (אנדרואיד 11+): אפשרויות מפתחים → Wireless "
+    "debugging → Pair device with pairing code. הזן כאן את "
+    "כתובת הצימוד (IP:port) + קוד הצימוד, ואת כתובת החיבור "
+    "(IP:port שמופיעה במסך Wireless debugging הראשי — "
+    "פורט אחר מהצימוד), ולחץ חבר ב-Wi-Fi. הטלפון והמחשב "
+    "חייבים להיות על אותה רשת Wi-Fi.",
+]
+
+
+def _phones_registry_path():
+    return Path.home() / ".photo_sorter" / "phones.json"
+
+
+def _phones_registry():
+    try:
+        import json as _json
+        data = _json.loads(_phones_registry_path()
+                           .read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def phone_label(serial):
+    """Display label for adb:<serial> (model remembered locally)."""
+    entry = _phones_registry().get(str(serial)) or {}
+    label = entry.get("label") or entry.get("model") or ""
+    return f"📱 {label}" if label else f"📱 טלפון {serial}"
+
+
+def parse_adb_devices(output):
+    """Parse `adb devices -l` into device dicts (pure, testable)."""
+    devices = []
+    for line in str(output or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("List of devices") \
+                or line.startswith("*"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        serial, state = parts[0], parts[1]
+        props = {}
+        for part in parts[2:]:
+            if ":" in part:
+                key, _, value = part.partition(":")
+                props[key] = value
+        model = (props.get("model") or "").replace("_", " ").strip()
+        devices.append({
+            "serial": serial,
+            "state": state,
+            "ready": state == "device",
+            "model": model,
+            "product": props.get("product", ""),
+            "device_name": props.get("device", ""),
+            "transport_id": props.get("transport_id", ""),
+            "connection": ("Wi-Fi" if (":" in serial
+                                       or "_adb-tls" in serial)
+                           else "USB"),
+            "source_id": f"adb:{serial}",
+            "state_label": PHONE_STATE_LABELS.get(
+                state, f"⚠️ מצב {state}"),
+            "action": PHONE_STATE_ACTIONS.get(
+                state, "נתק וחבר שוב את הטלפון, ואז לחץ בדוק שוב."),
+        })
+    return devices
+
+
+def phones_state(adb="adb", force_search=False):
+    """ADB + every connected phone, for the accounts screen.
+
+    Existing ADB first (2.0.0 search); installing is offered only
+    when truly missing. Ready model names are remembered locally
+    (phones.json) so source labels stay readable when the phone
+    is unplugged. No photo is touched here."""
+    override = os.environ.get("PHOTO_SORTER_ADB") \
+        if adb == "adb" else None
+    if override or (adb and adb != "adb"):
+        exe = find_adb(adb)
+        status = {"found": bool(exe), "path": exe or "",
+                  "source": "PHOTO_SORTER_ADB" if override else adb,
+                  "searched": []}
+    else:
+        status = adb_status(force_search=force_search)
+        exe = status["path"] or None
+    devices, error = [], ""
+    if exe:
+        try:
+            proc = subprocess.run([exe, "devices", "-l"],
+                                  capture_output=True, text=True,
+                                  timeout=30)
+            devices = parse_adb_devices(proc.stdout)
+            if proc.returncode != 0 and not devices:
+                error = (proc.stderr or proc.stdout or "").strip()[:300]
+        except Exception as exc:
+            error = f"ADB לא ענה: {exc}"
+    registry = _phones_registry()
+    changed = False
+    for dev in devices:
+        known = registry.get(dev["serial"]) or {}
+        label = known.get("label") or dev["model"] or ""
+        dev["label"] = label or f"טלפון {dev['serial']}"
+        if dev["ready"] and dev["model"] and \
+                known.get("model") != dev["model"]:
+            registry[dev["serial"]] = {
+                **known, "model": dev["model"],
+                "label": known.get("label") or dev["model"]}
+            changed = True
+    if changed:
+        try:
+            import json as _json
+            path = _phones_registry_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(_json.dumps(registry,
+                                        ensure_ascii=False,
+                                        indent=2),
+                            encoding="utf-8")
+        except OSError:
+            pass
+    ready = [d for d in devices if d["ready"]]
+    if not status["found"]:
+        summary = ("לא נמצא ADB בכל המחשב — אפשר להתקין בלחיצה "
+                   "אחת למטה (רק באישורך), ואז לחבר טלפון.")
+    elif ready:
+        summary = (f"{len(ready)} טלפון/ים מוכנים לסריקה"
+                   + (f", ועוד {len(devices) - len(ready)} "
+                      "מחכים לאישור/חיבור" if len(devices) > len(ready)
+                      else "") + ".")
+    elif devices:
+        summary = ("טלפון מחובר אבל עדיין לא מוכן — ראה מה לעשות "
+                   "ליד כל טלפון, ואז לחץ בדוק שוב.")
+    else:
+        summary = ("ADB קיים במחשב, אבל לא מחובר טלפון. חבר USB "
+                   "עם USB debugging ואשר RSA בטלפון, או חבר "
+                   "ב-Wi-Fi ADB למטה.")
+    return {"adb": status, "devices": devices,
+            "ready_count": len(ready), "error": error,
+            "summary": summary,
+            "instructions": PHONE_INSTRUCTIONS}
+
+
+def _valid_host_port(value):
+    import re as _re
+    return bool(_re.fullmatch(
+        r"[A-Za-z0-9_.\-]+:\d{1,5}", str(value or "").strip()))
+
+
+def adb_connect_wifi(address, pair_address="", pair_code="",
+                     adb="adb"):
+    """Wireless debugging connect (Android 11+ pair + connect).
+
+    The pairing code is used once for `adb pair` and never stored
+    or logged. Returns phones_state plus a Hebrew log."""
+    address = str(address or "").strip()
+    pair_address = str(pair_address or "").strip()
+    pair_code = str(pair_code or "").strip()
+    if not _valid_host_port(address):
+        raise ValueError("כתובת חיבור Wi-Fi לא תקינה — צריך "
+                         "IP:port מהמסך Wireless debugging "
+                         "בטלפון, למשל 192.168.1.20:37123")
+    if pair_code and not _valid_host_port(pair_address):
+        raise ValueError("לצימוד צריך גם כתובת צימוד IP:port "
+                         "(Pair device with pairing code) וגם קוד.")
+    exe = find_adb(adb)
+    if not exe:
+        raise ValueError(ADB_MISSING_HE)
+    log = []
+    if pair_code:
+        proc = subprocess.run([exe, "pair", pair_address, pair_code],
+                              capture_output=True, text=True,
+                              timeout=60)
+        out = (proc.stdout or proc.stderr or "").strip()
+        if "Successfully paired" not in out and \
+                proc.returncode != 0:
+            raise ValueError("הצימוד נכשל: " + out[:200] +
+                             " — בדוק שהקוד והכתובת מהמסך הנוכחי "
+                             "בטלפון ושהרשת אותה רשת.")
+        log.append("הצימוד עם הטלפון הצליח.")
+    proc = subprocess.run([exe, "connect", address],
+                          capture_output=True, text=True, timeout=60)
+    out = (proc.stdout or proc.stderr or "").strip()
+    if "connected to" not in out.lower() and \
+            "already connected" not in out.lower():
+        raise ValueError("חיבור ה-Wi-Fi נכשל: " + out[:200] +
+                         " — בדוק כתובת/פורט חיבור (לא פורט "
+                         "הצימוד), אותה רשת Wi-Fi, ו-Wireless "
+                         "debugging דולק בטלפון.")
+    log.append(f"מחובר ב-Wi-Fi ADB: {address}")
+    state = phones_state(adb=adb)
+    state["log"] = log
+    return state
+
+
 def _adb(serial, args, adb="adb", timeout=120):
     exe = find_adb(adb)
     if not exe:

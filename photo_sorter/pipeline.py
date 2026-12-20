@@ -31,7 +31,8 @@ import sqlite3
 import time
 from pathlib import Path
 
-from .core import Photo, is_software_photo, synced_source_for_path
+from .core import (Photo, is_cloud_source, is_software_photo,
+                   synced_source_for_path)
 
 CHUNK_SIZE = 250
 
@@ -75,8 +76,9 @@ def priority_tier(path, mtime=0.0, source="", width=0, height=0,
     recent = bool(mtime) and (now - mtime) < 180 * 86400
     personal = bool(parts & _PERSONAL_PARTS) or \
         source.startswith("adb:") or \
-        source in ("google-drive", "onedrive", "google-photos-takeout") \
-        or bool(synced_source_for_path(path))
+        is_cloud_source(source) or \
+        source == "google-photos-takeout" or \
+        bool(synced_source_for_path(path))
     if parts & {"screenshots", "screenshot", "צילומי מסך"} or \
             "screenshot" in str(path).lower():
         return 2

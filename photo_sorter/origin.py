@@ -426,7 +426,14 @@ def _copy_node(photo, evidence=None):
             "missing": bool(photo.missing), "spreads_to": [],
             "delete_effect": "", "warnings": []}
     if source.startswith("adb:"):
-        node.update(kind="phone", label=KIND_LABELS["phone"],
+        serial = source.split(":", 1)[1]
+        try:
+            from .sources import phone_label
+            phone_name = phone_label(serial)
+        except Exception:
+            phone_name = f"📱 טלפון {serial}"
+        node.update(kind="phone",
+                    label=f"{phone_name} ({serial})",
                     delete_effect="מחיקה מהטלפון מוחקת את הקובץ "
                     "בטלפון; המראה במחשב והגיבוי בענן (אם פעיל) "
                     "לא נמחקים מזה לבד")
@@ -437,14 +444,22 @@ def _copy_node(photo, evidence=None):
             "לא ידוע מהאינדקס אם גיבוי הענן של הטלפון פעיל — "
             "בדוק באפליקציית הגיבוי לפני מחיקה מלאה")
         return node
-    if source in ("google-drive", "onedrive", "dropbox") and photo.cloud_id:
-        label = PROVIDER_LABELS[source]
-        node.update(kind="cloud_api", label=f"{KIND_LABELS['cloud_api']} · {label}",
+    from .core import parse_cloud_source
+    _service, _account = parse_cloud_source(source)
+    if _service and photo.cloud_id:
+        label = PROVIDER_LABELS[source.split(":")[0]]
+        try:
+            from . import cloud as _cloud
+            account_label = _cloud.source_label(source)
+        except Exception:
+            account_label = label
+        node.update(kind="cloud_api",
+                    label=f"{KIND_LABELS['cloud_api']} · {account_label}",
                     delete_effect=f"מחיקה דרך ה-API מעבירה לפח "
                     f"ב-{label} ומתפשטת למכשירים מסונכרנים; "
                     "המראה המקומית של הגלריה נמחקת בנפרד")
         node["spreads_to"] = [f"{label} בענן",
-                              "מכשירים/תיקיות מסונכרנות של אותו חשבון",
+                              "מכשירים/תיקיות מסונכרנות של אותו חשבון בלבד",
                               "מראה מקומית של הגלריה"]
         return node
     if source == "google-photos-takeout":

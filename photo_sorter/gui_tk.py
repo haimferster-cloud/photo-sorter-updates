@@ -218,28 +218,36 @@ def run_gui(db_path: Path, trash_dir: Path):
                       f"{stats['missing']} נעלמו", stats=stats)
 
     def do_phone_all():
+        # Every ready phone, each its own adb:<serial> source.
         from .sources import adb_pull_all
         devices, err = adb_devices()
         if not devices:
-            messagebox.showerror("ADB", err or "לא נמצא טלפון. חבר USB והפעל USB debugging")
+            messagebox.showerror(
+                "ADB", err or "לא נמצא טלפון מוכן. חבר USB, הפעל "
+                "USB debugging ואשר RSA בטלפון (adb-list לפרטים)")
             return
         dest = Path.home() / ".photo_sorter" / "phone_mirror"
-        status.set(f"מושך את כל התמונות מהטלפון {devices[0]} (כל /sdcard)...")
-        root.update_idletasks()
-        pull_stats = {}
-        paths, remote_map = adb_pull_all(
-            devices[0], dest, stats_out=pull_stats,
-            progress=lambda i, n: (status.set(f"בודק שינויים בטלפון {i}/{n}"),
-                                   root.update_idletasks()))
-        stats = {}
-        photos = scan_files(paths, source=f"adb:{devices[0]}",
-                            remote_map=remote_map,
-                            existing=index.existing_map(), stats_out=stats,
-                            complete=bool(pull_stats.get("complete")))
-        store(photos, f"מהטלפון: {len(photos)} תמונות · "
-                      f"{stats['new']} חדשות, {stats['changed']} שונו, "
-                      f"{stats['unchanged']} ללא שינוי, "
-                      f"{stats['missing']} נעלמו", stats=stats)
+        for serial in devices:
+            status.set(f"מושך את כל התמונות מהטלפון {serial} "
+                       "(כל /sdcard)...")
+            root.update_idletasks()
+            pull_stats = {}
+            paths, remote_map = adb_pull_all(
+                serial, dest, stats_out=pull_stats,
+                progress=lambda i, n: (
+                    status.set(f"בודק שינויים בטלפון {i}/{n}"),
+                    root.update_idletasks()))
+            stats = {}
+            photos = scan_files(
+                paths, source=f"adb:{serial}",
+                remote_map=remote_map,
+                existing=index.existing_map(), stats_out=stats,
+                complete=bool(pull_stats.get("complete")))
+            store(photos,
+                  f"מהטלפון {serial}: {len(photos)} תמונות · "
+                  f"{stats['new']} חדשות, {stats['changed']} שונו, "
+                  f"{stats['unchanged']} ללא שינוי, "
+                  f"{stats['missing']} נעלמו", stats=stats)
 
     def do_scan_pc():
         """Whole-PC scan dialog: drives/user folders, include/exclude."""

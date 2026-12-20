@@ -1,5 +1,13 @@
 """Cloud accounts + sources: Google, Microsoft, Dropbox, manual.
 
+2.2.0 multiple accounts per service: several Microsoft/OneDrive,
+Google Drive and Dropbox accounts can be connected at once. Each
+account is its own rclone remote (or its own advanced OAuth token),
+its own index source and its own mirror folder; the first account
+keeps the legacy remote/source/mirror names, so a connection made
+in 2.1.x migrates automatically as the first account and is never
+disconnected or renamed by the update.
+
 2.1.0 regular cloud connection: OneDrive, Google Drive and
 Dropbox connect in the browser through rclone's own built-in
 OAuth client -- no Azure, no card and no manual app registration
@@ -77,7 +85,8 @@ PROVIDERS = [
              "Cloud, בלי Client ID ובלי מפתחים. מסך האישור יגיד "
              "rclone. שים לב: Google הודיעה שהלקוח המשותף של "
              "rclone יפרוש במהלך 2026, אז ייתכן שבהמשך יידרש "
-             "חיבור מתקדם. האיתור לא מוריד תמונות למחשב.",
+             "חיבור מתקדם. האיתור לא מוריד תמונות למחשב. "
+             "אפשר לחבר כמה חשבונות Google במקביל, כל אחד בנפרד.",
      "can_read": True, "can_delete": True,
      "read_label": "קריאה: רשימת תמונות ומטא-דאטה",
      "delete_label": "מחיקה: לפח Drive, רק באישור שלך",
@@ -106,7 +115,8 @@ PROVIDERS = [
      "desc": "חיבור רגיל בלחיצה בדפדפן דרך rclone — בלי Azure, "
              "בלי כרטיס ובלי App registration. מסך האישור של "
              "Microsoft יגיד rclone, כי זה הלקוח המובנה שלו. "
-             "האיתור לא מוריד תמונות למחשב.",
+             "האיתור לא מוריד תמונות למחשב. אפשר לחבר כמה "
+             "חשבונות Microsoft/OneDrive במקביל, כל אחד בנפרד.",
      "can_read": True, "can_delete": True,
      "read_label": "קריאה: רשימת תמונות ומטא-דאטה",
      "delete_label": "מחיקה: לסל המחזור של OneDrive, רק באישור",
@@ -120,7 +130,8 @@ PROVIDERS = [
      "name": "Dropbox",
      "desc": "חיבור רגיל בלחיצה בדפדפן דרך rclone — בלי ליצור "
              "אפליקציית Dropbox ובלי App key. מסך האישור יגיד "
-             "rclone. האיתור לא מוריד תמונות למחשב.",
+             "rclone. האיתור לא מוריד תמונות למחשב. אפשר לחבר "
+             "כמה חשבונות Dropbox במקביל, כל אחד בנפרד.",
      "can_read": True, "can_delete": True,
      "read_label": "קריאה: רשימת תמונות ומטא-דאטה",
      "delete_label": "מחיקה: לפח Dropbox, רק באישור שלך",
@@ -164,6 +175,356 @@ PROVIDERS = [
 PROVIDER_BY_ID = {p["id"]: p for p in PROVIDERS}
 OAUTH_SERVICES = ("google", "microsoft", "dropbox")
 
+# ------------------------------------------------- multiple accounts 2.2.0
+# One registry (cloud_accounts.json, local only) + discovery from
+# the isolated rclone.conf and tokens.json. A 2.1.x connection
+# (legacy remote photo_gallery_* / flat token) is discovered and
+# registered automatically as the FIRST account ("main") with its
+# legacy source/mirror names -- the update never disconnects,
+# renames or re-downloads it. Additional accounts get a fresh
+# acct-xxxxxx id (never reused), their own remote, source
+# ("onedrive:acct-xxxxxx"), mirror folder and cloud_id prefix.
+MAIN_ACCOUNT = "main"
+SERVICE_LABELS = {"google": "Google Drive",
+                  "microsoft": "OneDrive / Microsoft",
+                  "dropbox": "Dropbox"}
+SERVICE_SOURCE_BASES = {"google": "google-drive",
+                        "microsoft": "onedrive",
+                        "dropbox": "dropbox"}
+_MIRROR_BASES = {"google": "google-drive", "microsoft": "onedrive",
+                 "dropbox": "dropbox"}
+_ACCOUNT_ID_RE = re.compile(r"^acct-[0-9a-z]+$")
+_label_cache = {"key": None, "labels": {}}
+
+
+def _accounts_path():
+    return HOME / "cloud_accounts.json"
+
+
+def valid_account_id(account_id):
+    return account_id == MAIN_ACCOUNT or \
+        bool(_ACCOUNT_ID_RE.match(str(account_id or "")))
+
+
+def source_id_for(service, account_id=MAIN_ACCOUNT):
+    base = SERVICE_SOURCE_BASES[service]
+    if not account_id or account_id == MAIN_ACCOUNT:
+        return base
+    return f"{base}:{account_id}"
+
+
+def parse_source_id(source):
+    """(service, account_id) or (None, '') -- see core.parse_cloud_source."""
+    from .core import parse_cloud_source
+    return parse_cloud_source(source)
+
+
+def remote_name(service, account_id=MAIN_ACCOUNT):
+    base = RCLONE_REMOTES[service]
+    if not account_id or account_id == MAIN_ACCOUNT:
+        return base
+    return f"{base}_{account_id.replace('-', '_')}"
+
+
+def mirror_base(service, account_id=MAIN_ACCOUNT):
+    base = _MIRROR_BASES[service]
+    if not account_id or account_id == MAIN_ACCOUNT:
+        return MIRROR / base
+    return MIRROR / f"{base}-{account_id}"
+
+
+def _rclone_sections():
+    """{remote_name: {key: value}} from our isolated rclone.conf."""
+    sections, current = {}, None
+    try:
+        text = RCLONE_CONFIG.read_text(encoding="utf-8",
+                                       errors="ignore")
+    except OSError:
+        return sections
+    for line in text.splitlines():
+        line = line.strip()
+        match = re.match(r"^\[(.+)\]$", line)
+        if match:
+            current = match.group(1).strip()
+            sections[current] = {}
+        elif current and "=" in line:
+            key, _, value = line.partition("=")
+            sections[current][key.strip()] = value.strip()
+    return sections
+
+
+def _discovered_rclone_accounts():
+    """{(service, account_id): remote} present in rclone.conf."""
+    found = {}
+    sections = _rclone_sections()
+    for service, base in RCLONE_REMOTES.items():
+        for name, values in sections.items():
+            if values.get("type") != RCLONE_TYPES[service]:
+                continue
+            if name == base:
+                found[(service, MAIN_ACCOUNT)] = name
+            elif name.startswith(base + "_acct_"):
+                account_id = "acct-" + name[len(base) + 6:]
+                if valid_account_id(account_id):
+                    found[(service, account_id)] = name
+    return found
+
+
+def _token_map():
+    """{service: {account_id: token}}; migrates the 2.1.x flat
+    {service: token} shape in memory as the first account."""
+    raw = _tokens()
+    out = {}
+    for service in OAUTH_SERVICES:
+        entry = raw.get(service)
+        if not isinstance(entry, dict):
+            continue
+        if isinstance(entry.get("accounts"), dict):
+            out[service] = {aid: tok for aid, tok
+                            in entry["accounts"].items()
+                            if isinstance(tok, dict)
+                            and valid_account_id(aid)}
+        elif entry.get("access_token") or entry.get("refresh_token"):
+            out[service] = {MAIN_ACCOUNT: entry}
+    return out
+
+
+def _save_token_map(token_map):
+    data = {}
+    for service, accounts in token_map.items():
+        accounts = {aid: tok for aid, tok in accounts.items() if tok}
+        if accounts:
+            data[service] = {"accounts": accounts}
+    _save_tokens(data)
+
+
+def _load_registry():
+    try:
+        data = json.loads(_accounts_path().read_text(
+            encoding="utf-8"))
+        if isinstance(data, dict) and \
+                isinstance(data.get("accounts"), list):
+            return data
+    except Exception:
+        pass
+    return {"version": 1, "accounts": []}
+
+
+def _save_registry(registry):
+    _write_private(_accounts_path(), registry)
+    _label_cache["key"] = None
+
+
+def _jwt_account_info(token_json):
+    """Name/email from a Microsoft JWT access token, best effort.
+
+    Local only: the token already lives in our rclone.conf; only
+    the display name/email claims are read, never logged/sent."""
+    try:
+        token = json.loads(token_json or "{}")
+        access = token.get("access_token") or ""
+        payload = access.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        import base64
+        claims = json.loads(base64.urlsafe_b64decode(payload))
+        return {"name": claims.get("name", ""),
+                "email": claims.get("preferred_username")
+                or claims.get("upn") or claims.get("email", "")}
+    except Exception:
+        return {}
+
+
+def _rclone_account_info(service, account_id):
+    section = _rclone_sections().get(
+        remote_name(service, account_id)) or {}
+    return _jwt_account_info(section.get("token", ""))
+
+
+def _ensure_registry():
+    """Merge registry + rclone remotes + tokens; persist migration.
+
+    This is what turns a 2.1.x OneDrive connection into the first
+    account automatically, without touching the remote itself."""
+    registry = _load_registry()
+    entries = {}
+    for entry in registry.get("accounts", []):
+        service, account_id = entry.get("service"), entry.get("id")
+        if service in OAUTH_SERVICES and valid_account_id(account_id):
+            entries[(service, account_id)] = dict(entry)
+    remotes = _discovered_rclone_accounts()
+    token_map = _token_map()
+    keys = set(remotes) | {(s, aid) for s, accs in token_map.items()
+                           for aid in accs}
+    changed = False
+    for service, account_id in sorted(keys):
+        entry = entries.get((service, account_id))
+        if entry is None:
+            entry = {"id": account_id, "service": service,
+                     "label": "", "name": "", "email": "",
+                     "created_at": time.time()}
+            entries[(service, account_id)] = entry
+            changed = True
+        info = {}
+        token = (token_map.get(service) or {}).get(account_id) or {}
+        if token.get("account"):
+            info = token["account"]
+        if (service, account_id) in remotes and not info.get("email"):
+            info = {**_rclone_account_info(service, account_id),
+                    **{k: v for k, v in info.items() if v}}
+        for field in ("name", "email"):
+            if info.get(field) and entry.get(field) != info[field]:
+                entry[field] = info[field]
+                changed = True
+    # Drop stale entries with neither remote nor token (manual
+    # cleanup); a disconnected account is removed by disconnect().
+    for key in list(entries):
+        if key not in keys:
+            del entries[key]
+            changed = True
+    ordered = sorted(entries.values(),
+                     key=lambda e: (e["service"],
+                                    e["id"] != MAIN_ACCOUNT,
+                                    e.get("created_at") or 0,
+                                    e["id"]))
+    if changed or registry.get("accounts") != ordered:
+        registry = {"version": 1, "accounts": ordered}
+        try:
+            _save_registry(registry)
+        except OSError:
+            pass
+    return registry
+
+
+def list_accounts(service=None):
+    """All connected accounts (optionally one service), enriched.
+
+    Local files only. Each account: id, service, source_id,
+    remote, label/name/email/display_name, method, connected."""
+    registry = _ensure_registry()
+    remotes = _discovered_rclone_accounts()
+    token_map = _token_map()
+    out, counters = [], {}
+    for entry in registry["accounts"]:
+        svc, account_id = entry["service"], entry["id"]
+        if service and svc != service:
+            continue
+        counters[svc] = counters.get(svc, 0) + 1
+        token = (token_map.get(svc) or {}).get(account_id)
+        rclone_connected = (svc, account_id) in remotes
+        advanced_connected = _token_connected(token)
+        display = entry.get("label") or entry.get("name") or \
+            entry.get("email") or f"חשבון {counters[svc]}"
+        out.append({
+            "id": account_id, "service": svc,
+            "source_id": source_id_for(svc, account_id),
+            "remote": remote_name(svc, account_id),
+            "label": entry.get("label", ""),
+            "name": entry.get("name", ""),
+            "email": entry.get("email", ""),
+            "display_name": display,
+            "method": ("both" if rclone_connected
+                       and advanced_connected else
+                       "rclone" if rclone_connected else
+                       "advanced" if advanced_connected else ""),
+            "connected": bool(rclone_connected
+                              or advanced_connected),
+            "rclone_connected": rclone_connected,
+            "advanced_connected": bool(advanced_connected),
+            "is_first": account_id == MAIN_ACCOUNT,
+        })
+    return out
+
+
+def connected_accounts(service):
+    return [a for a in list_accounts(service) if a["connected"]]
+
+
+def get_account(service, account_id):
+    for account in list_accounts(service):
+        if account["id"] == account_id:
+            return account
+    return None
+
+
+def _new_account_id(service):
+    existing = {a["id"] for a in list_accounts(service)}
+    existing |= {aid for (svc, aid)
+                 in _discovered_rclone_accounts() if svc == service}
+    while True:
+        account_id = "acct-" + secrets.token_hex(3)
+        if account_id not in existing:
+            return account_id
+
+
+def _register_account(service, account_id, name="", email=""):
+    registry = _ensure_registry()
+    for entry in registry["accounts"]:
+        if entry["service"] == service and entry["id"] == account_id:
+            if name:
+                entry["name"] = name
+            if email:
+                entry["email"] = email
+            break
+    else:
+        registry["accounts"].append({
+            "id": account_id, "service": service, "label": "",
+            "name": name or "", "email": email or "",
+            "created_at": time.time()})
+    _save_registry(registry)
+    return get_account(service, account_id)
+
+
+def rename_account(service, account_id, label):
+    """User display label, to tell two accounts apart when the
+    service does not expose name/email to rclone."""
+    if service not in OAUTH_SERVICES or \
+            not valid_account_id(account_id):
+        raise ValueError("חשבון לא מוכר")
+    registry = _ensure_registry()
+    for entry in registry["accounts"]:
+        if entry["service"] == service and entry["id"] == account_id:
+            entry["label"] = str(label or "").strip()[:80]
+            _save_registry(registry)
+            return get_account(service, account_id)
+    raise ValueError("החשבון לא מחובר")
+
+
+def account_display(service, account_id):
+    account = get_account(service, account_id)
+    return account["display_name"] if account else account_id
+
+
+def source_label(source):
+    """Hebrew label for a cloud source id, with the account name."""
+    service, account_id = parse_source_id(source)
+    if not service:
+        return str(source or "")
+    base = {"google": "☁️ Google Drive", "microsoft": "☁️ OneDrive",
+            "dropbox": "📦 Dropbox"}[service]
+    try:
+        stamp = tuple(
+            (str(path), path.stat().st_mtime if path.exists() else 0)
+            for path in (_accounts_path(), RCLONE_CONFIG, TOKENS_PATH))
+    except OSError:
+        stamp = None
+    if _label_cache["key"] != stamp:
+        labels = {}
+        try:
+            for account in list_accounts():
+                svc_base = {"google": "☁️ Google Drive",
+                            "microsoft": "☁️ OneDrive",
+                            "dropbox": "📦 Dropbox"}[account["service"]]
+                labels[account["source_id"]] = \
+                    f"{svc_base} · {account['display_name']}"
+        except Exception:
+            labels = {}
+        _label_cache.update(key=stamp, labels=labels)
+    if source in _label_cache["labels"]:
+        return _label_cache["labels"][source]
+    if account_id == MAIN_ACCOUNT:
+        return base
+    return f"{base} · חשבון {account_id}"
+
 
 # ------------------------------------------------- regular rclone route
 # downloads.rclone.org sits behind a CDN that answers the default
@@ -175,7 +536,7 @@ OAUTH_SERVICES = ("google", "microsoft", "dropbox")
 # rclone GitHub release assets, and WinGet (Rclone.Rclone).
 _RCLONE_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
               "AppleWebKit/537.36 (KHTML, like Gecko) "
-              "Chrome/131.0.0.0 Safari/537.36 PhotoGallery/2.1.2")
+              "Chrome/131.0.0.0 Safari/537.36 PhotoGallery/2.2.0")
 _RCLONE_DL_HEADERS = {"User-Agent": _RCLONE_UA,
                       "Accept": "*/*",
                       "Accept-Language": "en-US,en;q=0.9"}
@@ -549,35 +910,24 @@ def _run_rclone(args, timeout=300, log=None, check=True):
     return proc.returncode, "\n".join(lines)
 
 
-def rclone_remote_exists(service):
-    remote = RCLONE_REMOTES.get(service, "")
-    if not remote or not RCLONE_CONFIG.exists():
+def rclone_remote_exists(service, account_id=MAIN_ACCOUNT):
+    if service not in RCLONE_REMOTES or \
+            not valid_account_id(account_id):
         return False
-    try:
-        text = RCLONE_CONFIG.read_text(encoding="utf-8",
-                                       errors="ignore")
-    except OSError:
-        return False
-    match = re.search(rf"(?ms)^\[{re.escape(remote)}\]\s*(.*?)(?=^\[|\Z)",
-                      text)
-    if not match:
-        return False
-    section = match.group(1)
-    return bool(re.search(r"(?m)^\s*type\s*=\s*" +
-                          re.escape(RCLONE_TYPES[service]) + r"\s*$",
-                          section))
+    return (service, account_id) in _discovered_rclone_accounts()
 
 
-def _rclone_connect(service, log=print):
-    """Regular browser OAuth via rclone's built-in client.
-
-    No Azure/card/manual registration. On reconnect the previous
-    isolated config is restored if authorization fails."""
+def _rclone_connect(service, account_id=MAIN_ACCOUNT, log=print):
+    """Regular browser OAuth via rclone's built-in client, for ONE
+    account (its own remote). No Azure/card/manual registration.
+    On failure the previous isolated config is restored, so other
+    accounts -- and a reconnected account's old connection -- are
+    untouched."""
     ensure_rclone(log=log)
     HOME.mkdir(parents=True, exist_ok=True)
     backup = (RCLONE_CONFIG.read_bytes()
               if RCLONE_CONFIG.exists() else None)
-    remote = RCLONE_REMOTES[service]
+    remote = remote_name(service, account_id)
     options = {
         "google": ["scope=drive", "config_shared_client_id=true",
                    "config_is_local=true"],
@@ -586,14 +936,16 @@ def _rclone_connect(service, log=print):
         "dropbox": ["config_is_local=true"],
     }[service]
     try:
-        if rclone_remote_exists(service):
+        if rclone_remote_exists(service, account_id):
             _run_rclone(["config", "delete", remote], timeout=60)
         log("נפתח דפדפן לאישור רגיל. מסך האישור יגיד rclone — "
-            "זה הלקוח המובנה שמחבר בלי Azure ובלי Client ID שלך.")
+            "זה הלקוח המובנה שמחבר בלי Azure ובלי Client ID שלך. "
+            "אם הדפדפן מחובר לחשבון אחר, החלף חשבון במסך האישור "
+            "כדי לחבר את החשבון הנוסף.")
         _run_rclone(["config", "create", remote,
                      RCLONE_TYPES[service], *options],
                     timeout=600, log=log)
-        if not rclone_remote_exists(service):
+        if not rclone_remote_exists(service, account_id):
             raise RuntimeError("האישור בדפדפן לא יצר חיבור. "
                                "לחץ חבר שוב ואשר עד הסוף.")
         # Metadata-only proof the remote answers; downloads nothing.
@@ -612,11 +964,32 @@ def _rclone_connect(service, log=print):
         os.chmod(RCLONE_CONFIG, 0o600)
     except OSError:
         pass
-    return {"name": "חיבור רגיל דרך rclone", "email": ""}
+    info = _rclone_account_info(service, account_id)
+    return {"name": info.get("name") or "חיבור רגיל דרך rclone",
+            "email": info.get("email", "")}
 
 
-def _rclone_list_images(service, log=print, limit=0):
-    remote = RCLONE_REMOTES[service]
+def _rclone_id(account_id, path):
+    """cloud_id for a rclone copy. First account keeps the legacy
+    "rclone:<path>"; additional accounts embed their id so a copy
+    can never be deleted/downloaded through the wrong account."""
+    if not account_id or account_id == MAIN_ACCOUNT:
+        return RCLONE_ID_PREFIX + path
+    return f"{RCLONE_ID_PREFIX}{account_id}:{path}"
+
+
+def _parse_rclone_id(cloud_id):
+    """(account_id, path) from a rclone cloud_id."""
+    rest = str(cloud_id)[len(RCLONE_ID_PREFIX):]
+    head, sep, tail = rest.partition(":")
+    if sep and _ACCOUNT_ID_RE.match(head):
+        return head, tail
+    return MAIN_ACCOUNT, rest
+
+
+def _rclone_list_images(service, account_id=MAIN_ACCOUNT,
+                        log=print, limit=0):
+    remote = remote_name(service, account_id)
     _, out = _run_rclone(
         ["lsjson", "-R", "--files-only", f"{remote}:"],
         timeout=1800)
@@ -637,29 +1010,38 @@ def _rclone_list_images(service, log=print, limit=0):
         items.append({"name": name, "path": path,
                       "size": entry.get("Size"),
                       "modified": entry.get("ModTime", ""),
-                      "id": RCLONE_ID_PREFIX + path})
+                      "id": _rclone_id(account_id, path)})
         if limit and len(items) >= limit:
             break
     log(f"{remote}: {len(items)} תמונות (מטא-דאטה בלבד)")
     return items
 
 
-def _rclone_download(service, cloud_id, dest: Path):
-    path = cloud_id[len(RCLONE_ID_PREFIX):]
+def _rclone_download(service, cloud_id, dest: Path,
+                     account_id=None):
+    owner, path = _parse_rclone_id(cloud_id)
+    if account_id and account_id != owner:
+        raise RuntimeError("העותק שייך לחשבון אחר — לא מוריד "
+                           "דרך החשבון הלא נכון.")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    _run_rclone(["copyto", f"{RCLONE_REMOTES[service]}:{path}",
+    _run_rclone(["copyto",
+                 f"{remote_name(service, owner)}:{path}",
                  str(dest)], timeout=1800)
     return dest
 
 
-def _rclone_delete(service, cloud_id):
-    path = cloud_id[len(RCLONE_ID_PREFIX):]
-    _run_rclone(["deletefile", f"{RCLONE_REMOTES[service]}:{path}"],
+def _rclone_delete(service, cloud_id, account_id=None):
+    owner, path = _parse_rclone_id(cloud_id)
+    if account_id and account_id != owner:
+        raise RuntimeError("העותק שייך לחשבון אחר — לא מוחק "
+                           "דרך החשבון הלא נכון.")
+    _run_rclone(["deletefile",
+                 f"{remote_name(service, owner)}:{path}"],
                 timeout=300)
-    label = {"google": "Google Drive", "microsoft": "OneDrive",
-             "dropbox": "Dropbox"}[service]
-    return f"{label} {path}: הועבר לפח/סל המחזור של השירות"
-
+    label = SERVICE_LABELS[service]
+    who = account_display(service, owner)
+    return (f"{label} ({who}) {path}: הועבר לפח/סל המחזור "
+            "של השירות")
 
 
 def load_config():
@@ -715,19 +1097,58 @@ def save_config(service, client_id, client_secret=""):
             "has_secret": bool(entry.get("client_secret"))}
 
 
-def disconnect(service):
-    """Forget the local token. Cloud photos are untouched."""
+def disconnect(service, account_id=None):
+    """Forget ONE account's local connection (remote + token +
+    registry entry). Other accounts of the same service and all
+    cloud photos are untouched. Default: the first account
+    (legacy behaviour)."""
     if service not in OAUTH_SERVICES:
         raise ValueError(f"שירות לא מוכר: {service}")
-    tokens = _tokens()
-    existed = tokens.pop(service, None) is not None
-    _save_tokens(tokens)
-    if rclone_remote_exists(service):
-        if find_rclone():
-            _run_rclone(["config", "delete", RCLONE_REMOTES[service]],
-                        timeout=60)
+    account_id = account_id or MAIN_ACCOUNT
+    if not valid_account_id(account_id):
+        raise ValueError(f"חשבון לא מוכר: {account_id}")
+    existed = False
+    token_map = _token_map()
+    if (token_map.get(service) or {}).pop(account_id, None) \
+            is not None:
         existed = True
-    return {"service": service, "disconnected": existed}
+        _save_token_map(token_map)
+    if rclone_remote_exists(service, account_id):
+        if find_rclone():
+            _run_rclone(["config", "delete",
+                         remote_name(service, account_id)],
+                        timeout=60)
+        else:
+            # No rclone binary to delete with: remove just this
+            # remote's section from our isolated config.
+            sections = _rclone_sections()
+            sections.pop(remote_name(service, account_id), None)
+            lines = []
+            for name, values in sections.items():
+                lines.append(f"[{name}]")
+                lines += [f"{k} = {v}" for k, v in values.items()]
+                lines.append("")
+            if lines:
+                RCLONE_CONFIG.write_text("\n".join(lines),
+                                         encoding="utf-8")
+            else:
+                try:
+                    RCLONE_CONFIG.unlink()
+                except OSError:
+                    pass
+        existed = True
+    registry = _load_registry()
+    before = len(registry.get("accounts", []))
+    registry["accounts"] = [
+        e for e in registry.get("accounts", [])
+        if not (e.get("service") == service
+                and e.get("id") == account_id)]
+    if len(registry["accounts"]) != before:
+        existed = True
+        _save_registry(registry)
+    _label_cache["key"] = None
+    return {"service": service, "account_id": account_id,
+            "disconnected": existed}
 
 
 def _token_connected(token):
@@ -742,24 +1163,23 @@ def _token_connected(token):
 def accounts_state(detected=None):
     """Accounts-screen state. Local files only: no network, and
     absolutely no cloud photo download. `detected` maps provider
-    id -> evidence string (synced folder / indexed copies / plan)."""
+    id -> evidence string (synced folder / indexed copies / plan).
+    Each provider carries its full accounts list (2.2.0)."""
     detected = detected or {}
-    cfg, tokens = load_config(), _tokens()
+    cfg = load_config()
+    all_accounts = list_accounts()
     out = []
     for p in PROVIDERS:
         service = p["service"]
-        token = tokens.get(service) if service else None
-        legacy_connected = _token_connected(token)
-        rclone_connected = bool(service and
-                                rclone_remote_exists(service))
-        connected = legacy_connected or rclone_connected
+        accounts = [a for a in all_accounts
+                    if a["service"] == service] if service else []
+        connected_accounts_list = [a for a in accounts
+                                   if a["connected"]]
+        connected = bool(connected_accounts_list)
         advanced_configured = bool(
             service and (cfg.get(service) or {}).get("client_id"))
-        # Regular route needs no user configuration at all.
         configured = bool(service) or advanced_configured
-        account = (token or {}).get("account") or {}
-        if rclone_connected and not account:
-            account = {"name": "חיבור רגיל דרך rclone", "email": ""}
+        first = connected_accounts_list[0] if connected else None
         evidence = detected.get(p["id"], "")
         out.append({
             **{k: p[k] for k in ("id", "service", "icon", "name", "desc",
@@ -771,19 +1191,19 @@ def accounts_state(detected=None):
             "connected": connected,
             "configured": configured,
             "advanced_configured": advanced_configured,
-            "connection_method": ("rclone" if rclone_connected else
-                                  "advanced" if legacy_connected else
+            "connection_method": (first["method"] if first else
                                   "regular" if service else "manual"),
             "regular_available": bool(service),
             "has_secret": bool(service and
                                (cfg.get(service) or {}).get("client_secret")),
-            "account_name": account.get("name", ""),
-            "account_email": account.get("email", ""),
+            "account_name": first["name"] if first else "",
+            "account_email": first["email"] if first else "",
+            "accounts": accounts,
+            "accounts_count": len(connected_accounts_list),
+            "can_add_account": bool(service)
+            and not p.get("shares_service"),
             "detected": bool(evidence),
             "detected_evidence": evidence,
-            # Attention = we can see this cloud exists here, but the
-            # gallery has no API connection to it. Manual providers
-            # still count: the user should see the honest route.
             "needs_attention": bool(evidence) and not connected,
         })
     return {"providers": out,
@@ -955,69 +1375,93 @@ def _require_config(service, label):
     return cfg
 
 
-def _finish_auth(service, token):
+def _finish_auth(service, token, account_id=MAIN_ACCOUNT):
     token["account"] = _fetch_account(
         service, token.get("access_token", ""))
-    tokens = _tokens()
+    token_map = _token_map()
+    accounts = token_map.setdefault(service, {})
     # Keep a previous refresh token if the provider omitted one.
-    old = tokens.get(service) or {}
+    old = accounts.get(account_id) or {}
     if not token.get("refresh_token") and old.get("refresh_token"):
         token["refresh_token"] = old["refresh_token"]
-    tokens[service] = token
-    _save_tokens(tokens)
+    accounts[account_id] = token
+    _save_token_map(token_map)
     return token
 
 
-def google_auth():
+def google_auth(account_id=MAIN_ACCOUNT):
     cfg = _require_config("google", "Google")
     token = _oauth_loopback(
         "https://accounts.google.com/o/oauth2/v2/auth",
         "https://oauth2.googleapis.com/token",
-        cfg["client_id"], cfg.get("client_secret", ""), GOOGLE_SCOPES)
-    return _finish_auth("google", token)
+        cfg["client_id"], cfg.get("client_secret", ""), GOOGLE_SCOPES,
+        extra={"prompt": "select_account consent"})
+    return _finish_auth("google", token, account_id)
 
 
-def microsoft_auth():
+def microsoft_auth(account_id=MAIN_ACCOUNT):
     cfg = _require_config("microsoft", "Microsoft / OneDrive")
     token = _oauth_loopback(
         "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
         "https://login.microsoftonline.com/common/oauth2/v2.0/token",
-        cfg["client_id"], cfg.get("client_secret", ""), MS_SCOPES)
-    return _finish_auth("microsoft", token)
+        cfg["client_id"], cfg.get("client_secret", ""), MS_SCOPES,
+        extra={"prompt": "select_account"})
+    return _finish_auth("microsoft", token, account_id)
 
 
-def dropbox_auth():
+def dropbox_auth(account_id=MAIN_ACCOUNT):
     cfg = _require_config("dropbox", "Dropbox")
     token = _oauth_loopback(
         "https://www.dropbox.com/oauth2/authorize",
         "https://api.dropboxapi.com/oauth2/token",
         cfg["client_id"], cfg.get("client_secret", ""), DROPBOX_SCOPES,
-        extra={"token_access_type": "offline"})
-    return _finish_auth("dropbox", token)
+        extra={"token_access_type": "offline",
+               "force_reapprove": "true"})
+    return _finish_auth("dropbox", token, account_id)
 
 
-def connect(service, mode="regular", log=print):
-    """Connect in the browser. Regular (default) uses rclone's
-    built-in client: no Azure/card/manual registration. Advanced
-    uses the user's own Client ID from cloud.json."""
+def connect(service, mode="regular", account_id=None, add=False,
+            log=print):
+    """Connect in the browser, one account at a time.
+
+    Regular (default) uses rclone's built-in client: no Azure/
+    card/manual registration, each account its own remote.
+    Advanced uses the user's own Client ID, each account its own
+    token. account_id reconnects that account; add=True creates a
+    NEW additional account; neither reconnects/creates the first
+    account (legacy behaviour, existing connection preserved)."""
     if service not in OAUTH_SERVICES:
         raise ValueError(f"לשירות {service} אין חיבור OAuth חיצוני")
+    if add:
+        account_id = _new_account_id(service)
+    account_id = account_id or MAIN_ACCOUNT
+    if not valid_account_id(account_id):
+        raise ValueError(f"חשבון לא מוכר: {account_id}")
     if mode != "advanced":
-        return _rclone_connect(service, log=log)
-    fn = {"google": google_auth, "microsoft": microsoft_auth,
-          "dropbox": dropbox_auth}[service]
-    token = fn()
-    return token.get("account") or {}
+        info = _rclone_connect(service, account_id, log=log)
+    else:
+        fn = {"google": google_auth, "microsoft": microsoft_auth,
+              "dropbox": dropbox_auth}[service]
+        token = fn(account_id)
+        info = token.get("account") or {}
+    account = _register_account(
+        service, account_id,
+        name="" if info.get("name") == "חיבור רגיל דרך rclone"
+        else info.get("name", ""),
+        email=info.get("email", ""))
+    return {**(info or {}), "account_id": account_id,
+            "source_id": source_id_for(service, account_id),
+            "display_name": (account or {}).get("display_name", "")}
 
 
-def _access_token(service):
-    tokens = _tokens()
-    token = tokens.get(service)
+def _access_token(service, account_id=MAIN_ACCOUNT):
+    token_map = _token_map()
+    token = (token_map.get(service) or {}).get(account_id)
     if not token:
-        label = {"google": "Google", "microsoft": "Microsoft / OneDrive",
-                 "dropbox": "Dropbox"}.get(service, service)
+        label = SERVICE_LABELS.get(service, service)
         raise RuntimeError(
-            f"לא מחובר ל-{label}. פתח ☁️ חיבור חשבונות ענן ולחץ חבר.")
+            f"החשבון הזה לא מחובר ל-{label}. פתח ☁️ חיבור "
+            "חשבונות ענן ולחץ חבר ליד החשבון.")
     expires = token.get("obtained_at", 0) + token.get("expires_in", 3600)
     if time.time() < expires - 120 and token.get("access_token"):
         return token["access_token"]
@@ -1052,19 +1496,64 @@ def _access_token(service):
     fresh["obtained_at"] = time.time()
     if token.get("account"):
         fresh["account"] = token["account"]
-    tokens[service] = fresh
-    _save_tokens(tokens)
+    token_map.setdefault(service, {})[account_id] = fresh
+    _save_token_map(token_map)
     return fresh["access_token"]
 
 
+def _require_account_connection(service, account_id):
+    """Raise unless THIS account is connected (never fall back to
+    another account of the same service)."""
+    if rclone_remote_exists(service, account_id):
+        return "rclone"
+    token = (_token_map().get(service) or {}).get(account_id)
+    if _token_connected(token):
+        return "advanced"
+    raise RuntimeError(
+        f"החשבון הזה ({account_display(service, account_id)}) "
+        f"לא מחובר ל-{SERVICE_LABELS[service]}. פתח ☁️ חיבור "
+        "חשבונות ענן וחבר אותו שם — חשבון אחר של אותו שירות "
+        "לא נסרק במקומו.")
+
+
+def mirror_filename(service, item_id, name, discover=False,
+                    account_id=MAIN_ACCOUNT):
+    """Local mirror filename. First account keeps the exact 2.1.x
+    names (discover and mirror historically differ for Drive/
+    OneDrive); additional accounts hash the full account-scoped
+    cloud_id, so identical paths in two accounts never collide."""
+    item_id = str(item_id)
+    if service == "google":
+        safe = item_id[:12] if discover and \
+            account_id == MAIN_ACCOUNT else \
+            hashlib.sha256(item_id.encode()).hexdigest()[:12]
+    elif service == "microsoft":
+        safe = item_id[:16] if discover and \
+            account_id == MAIN_ACCOUNT else \
+            hashlib.sha256(item_id.encode()).hexdigest()[:16]
+    else:  # dropbox
+        safe = "".join(c for c in item_id if c.isalnum())[:16] \
+            or hashlib.sha256(item_id.encode()).hexdigest()[:16]
+        if account_id != MAIN_ACCOUNT:
+            safe = hashlib.sha256(item_id.encode()).hexdigest()[:16]
+    return f"{safe}_{name or 'photo'}"
+
+
+def discover_local_path(service, account_id, item_id, name):
+    return mirror_base(service, account_id) / mirror_filename(
+        service, item_id, name, discover=True, account_id=account_id)
+
+
 # ---------------------------------------------------------------- Google Drive
-def drive_list_images(log=print, limit=0):
-    """All image files in Google Drive (id, name, size, md5, modified)."""
-    if rclone_remote_exists("google"):
+def drive_list_images(log=print, limit=0, account_id=MAIN_ACCOUNT):
+    """All image files in ONE Google account (metadata only)."""
+    _require_account_connection("google", account_id)
+    if rclone_remote_exists("google", account_id):
         return [{"id": it["id"], "name": it["name"],
                  "size": it["size"], "modifiedTime": it["modified"]}
-                for it in _rclone_list_images("google", log, limit)]
-    token = _access_token("google")
+                for it in _rclone_list_images("google", account_id,
+                                              log, limit)]
+    token = _access_token("google", account_id)
     items, page = [], ""
     while True:
         q = urllib.parse.quote("mimeType contains 'image/' and trashed=false")
@@ -1081,10 +1570,11 @@ def drive_list_images(log=print, limit=0):
     return items[:limit] if limit else items
 
 
-def drive_download(file_id, dest: Path):
+def drive_download(file_id, dest: Path, account_id=None):
     if str(file_id).startswith(RCLONE_ID_PREFIX):
-        return _rclone_download("google", file_id, dest)
-    token = _access_token("google")
+        return _rclone_download("google", file_id, dest,
+                                account_id=account_id)
+    token = _access_token("google", account_id or MAIN_ACCOUNT)
     dest.parent.mkdir(parents=True, exist_ok=True)
     status, raw = _http(
         "GET", f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media",
@@ -1093,13 +1583,15 @@ def drive_download(file_id, dest: Path):
     return dest
 
 
-def drive_delete(file_id, approved=False, permanent=False):
+def drive_delete(file_id, approved=False, permanent=False,
+                 account_id=None):
     """Trash (default) or permanently delete a Drive file. Approval only."""
     if not approved:
         return "לא נמחק: חסר אישור"
     if str(file_id).startswith(RCLONE_ID_PREFIX):
-        return _rclone_delete("google", file_id)
-    token = _access_token("google")
+        return _rclone_delete("google", file_id,
+                              account_id=account_id)
+    token = _access_token("google", account_id or MAIN_ACCOUNT)
     if permanent:
         _http("DELETE", f"https://www.googleapis.com/drive/v3/files/{file_id}",
               token=token)
@@ -1110,20 +1602,22 @@ def drive_delete(file_id, approved=False, permanent=False):
     return f"Drive {file_id}: הועבר לפח Drive"
 
 
-def drive_mirror(log=print, limit=0, progress=None, stats_out=None):
+def drive_mirror(log=print, limit=0, progress=None, stats_out=None,
+                 account_id=MAIN_ACCOUNT):
     """Incremental Drive mirror: list metadata, download only
     new/changed (size or modifiedTime differs from local mirror).
     Returns (local_paths, id_map). stats_out: total/downloaded/
     skipped_unchanged/failed/complete (complete=False when limited,
     so the caller must not mark unlisted files missing)."""
-    items = drive_list_images(log=log, limit=limit)
-    base = MIRROR / "google-drive"
+    items = drive_list_images(log=log, limit=limit,
+                              account_id=account_id)
+    base = mirror_base("google", account_id)
     paths, id_map = [], {}
     downloaded = skipped = failed = 0
     for i, item in enumerate(items, 1):
         name = item.get("name") or item["id"]
-        safe = hashlib.sha256(str(item["id"]).encode()).hexdigest()[:12]
-        local = base / f"{safe}_{name}"
+        local = base / mirror_filename("google", item["id"], name,
+                                       account_id=account_id)
         id_map[str(local)] = item["id"]
         paths.append(str(local))
         modified = _iso_epoch(item.get("modifiedTime"))
@@ -1131,7 +1625,8 @@ def drive_mirror(log=print, limit=0, progress=None, stats_out=None):
             skipped += 1
         else:
             try:
-                drive_download(item["id"], local)
+                drive_download(item["id"], local,
+                               account_id=account_id)
                 downloaded += 1
                 if modified:
                     try:
@@ -1155,9 +1650,9 @@ def drive_mirror(log=print, limit=0, progress=None, stats_out=None):
 
 
 # ---------------------------------------------------------------- Google Photos
-def photos_list_app_created(log=print):
+def photos_list_app_created(log=print, account_id=MAIN_ACCOUNT):
     """ONLY media this app created (API limit since Mar 2025)."""
-    token = _access_token("google")
+    token = _access_token("google", account_id)
     items, page = [], ""
     while True:
         url = ("https://photoslibrary.googleapis.com/v1/mediaItems"
@@ -1215,14 +1710,18 @@ def takeout_import(source: Path, log=print):
 
 
 # ---------------------------------------------------------------- OneDrive
-def onedrive_list_images(log=print, limit=0):
-    """Recursive image list via regular rclone or Graph walk."""
-    if rclone_remote_exists("microsoft"):
+def onedrive_list_images(log=print, limit=0,
+                         account_id=MAIN_ACCOUNT):
+    """Recursive image list of ONE Microsoft account, metadata."""
+    _require_account_connection("microsoft", account_id)
+    if rclone_remote_exists("microsoft", account_id):
         return [{"id": it["id"], "name": it["name"],
                  "size": it["size"],
                  "lastModifiedDateTime": it["modified"]}
-                for it in _rclone_list_images("microsoft", log, limit)]
-    token = _access_token("microsoft")
+                for it in _rclone_list_images("microsoft",
+                                              account_id, log,
+                                              limit)]
+    token = _access_token("microsoft", account_id)
     items = []
     stack = ["root"]
     while stack:
@@ -1244,10 +1743,11 @@ def onedrive_list_images(log=print, limit=0):
     return items[:limit] if limit else items
 
 
-def onedrive_download(item_id, dest: Path):
+def onedrive_download(item_id, dest: Path, account_id=None):
     if str(item_id).startswith(RCLONE_ID_PREFIX):
-        return _rclone_download("microsoft", item_id, dest)
-    token = _access_token("microsoft")
+        return _rclone_download("microsoft", item_id, dest,
+                                account_id=account_id)
+    token = _access_token("microsoft", account_id or MAIN_ACCOUNT)
     dest.parent.mkdir(parents=True, exist_ok=True)
     status, raw = _http(
         "GET", f"https://graph.microsoft.com/v1.0/me/drive/items/{item_id}/content",
@@ -1256,28 +1756,32 @@ def onedrive_download(item_id, dest: Path):
     return dest
 
 
-def onedrive_delete(item_id, approved=False):
+def onedrive_delete(item_id, approved=False, account_id=None):
     """Delete = OneDrive recycle bin. Approval only."""
     if not approved:
         return "לא נמחק: חסר אישור"
     if str(item_id).startswith(RCLONE_ID_PREFIX):
-        return _rclone_delete("microsoft", item_id)
-    token = _access_token("microsoft")
+        return _rclone_delete("microsoft", item_id,
+                              account_id=account_id)
+    token = _access_token("microsoft", account_id or MAIN_ACCOUNT)
     _http("DELETE", f"https://graph.microsoft.com/v1.0/me/drive/items/{item_id}",
           token=token)
     return f"OneDrive {item_id}: הועבר לסל המחזור של OneDrive"
 
 
-def onedrive_mirror(log=print, limit=0, progress=None, stats_out=None):
+def onedrive_mirror(log=print, limit=0, progress=None,
+                    stats_out=None, account_id=MAIN_ACCOUNT):
     """Incremental OneDrive mirror: metadata list, download only
     new/changed. Same stats contract as drive_mirror."""
-    items = onedrive_list_images(log=log, limit=limit)
-    base = MIRROR / "onedrive"
+    items = onedrive_list_images(log=log, limit=limit,
+                                 account_id=account_id)
+    base = mirror_base("microsoft", account_id)
     paths, id_map = [], {}
     downloaded = skipped = failed = 0
     for i, item in enumerate(items, 1):
-        safe = hashlib.sha256(str(item["id"]).encode()).hexdigest()[:16]
-        local = base / f"{safe}_{item.get('name') or 'photo'}"
+        local = base / mirror_filename(
+            "microsoft", item["id"], item.get("name") or "photo",
+            account_id=account_id)
         id_map[str(local)] = item["id"]
         paths.append(str(local))
         modified = _iso_epoch(item.get("lastModifiedDateTime"))
@@ -1285,7 +1789,8 @@ def onedrive_mirror(log=print, limit=0, progress=None, stats_out=None):
             skipped += 1
         else:
             try:
-                onedrive_download(item["id"], local)
+                onedrive_download(item["id"], local,
+                                  account_id=account_id)
                 downloaded += 1
                 if modified:
                     try:
@@ -1309,31 +1814,36 @@ def onedrive_mirror(log=print, limit=0, progress=None, stats_out=None):
 
 
 # ---------------------------------------------------------------- Dropbox
-def _dropbox_rpc(path, payload):
-    token = _access_token("dropbox")
+def _dropbox_rpc(path, payload, account_id=MAIN_ACCOUNT):
+    token = _access_token("dropbox", account_id)
     return _http_json(
         "POST", f"https://api.dropboxapi.com/2/{path}", token=token,
         data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"}, timeout=180)
 
 
-def dropbox_list_images(log=print, limit=0):
-    """Metadata-only recursive image list via rclone or Dropbox API."""
-    if rclone_remote_exists("dropbox"):
+def dropbox_list_images(log=print, limit=0,
+                        account_id=MAIN_ACCOUNT):
+    """Metadata-only image list of ONE Dropbox account."""
+    _require_account_connection("dropbox", account_id)
+    if rclone_remote_exists("dropbox", account_id):
         return [{"id": it["id"], "name": it["name"],
                  "path_lower": it["path"], "size": it["size"],
                  "server_modified": it["modified"]}
-                for it in _rclone_list_images("dropbox", log, limit)]
+                for it in _rclone_list_images("dropbox", account_id,
+                                              log, limit)]
     from .core import IMAGE_EXTS
     items, cursor = [], None
     while True:
         if cursor:
             data = _dropbox_rpc("files/list_folder/continue",
-                                {"cursor": cursor})
+                                {"cursor": cursor},
+                                account_id=account_id)
         else:
             data = _dropbox_rpc("files/list_folder", {
                 "path": "", "recursive": True,
-                "include_deleted": False, "limit": 2000})
+                "include_deleted": False, "limit": 2000},
+                account_id=account_id)
         for entry in data.get("entries", []):
             if entry.get(".tag") != "file":
                 continue
@@ -1349,10 +1859,11 @@ def dropbox_list_images(log=print, limit=0):
     return items[:limit] if limit else items
 
 
-def dropbox_download(file_id, dest: Path):
+def dropbox_download(file_id, dest: Path, account_id=None):
     if str(file_id).startswith(RCLONE_ID_PREFIX):
-        return _rclone_download("dropbox", file_id, dest)
-    token = _access_token("dropbox")
+        return _rclone_download("dropbox", file_id, dest,
+                                account_id=account_id)
+    token = _access_token("dropbox", account_id or MAIN_ACCOUNT)
     dest.parent.mkdir(parents=True, exist_ok=True)
     status, raw = _http(
         "POST", "https://content.dropboxapi.com/2/files/download",
@@ -1363,29 +1874,34 @@ def dropbox_download(file_id, dest: Path):
     return dest
 
 
-def dropbox_delete(file_id, approved=False):
+def dropbox_delete(file_id, approved=False, account_id=None):
     """Delete = Dropbox trash (recoverable). Approval only."""
     if not approved:
         return "לא נמחק: חסר אישור"
     if str(file_id).startswith(RCLONE_ID_PREFIX):
-        return _rclone_delete("dropbox", file_id)
-    _dropbox_rpc("files/delete_v2", {"path": file_id})
+        return _rclone_delete("dropbox", file_id,
+                              account_id=account_id)
+    _dropbox_rpc("files/delete_v2", {"path": file_id},
+                 account_id=account_id or MAIN_ACCOUNT)
     return f"Dropbox {file_id}: הועבר לפח Dropbox"
 
 
-def dropbox_mirror(log=print, limit=0, progress=None, stats_out=None):
+def dropbox_mirror(log=print, limit=0, progress=None,
+                   stats_out=None, account_id=MAIN_ACCOUNT):
     """Incremental Dropbox mirror; same stats contract as Drive.
     Called only from an approved deep scan: downloads new/changed
     copies to the local mirror for tagging. Discovery never calls
     this (metadata only, nothing downloaded)."""
-    items = dropbox_list_images(log=log, limit=limit)
-    base = MIRROR / "dropbox"
+    items = dropbox_list_images(log=log, limit=limit,
+                                account_id=account_id)
+    base = mirror_base("dropbox", account_id)
     paths, id_map = [], {}
     downloaded = skipped = failed = 0
     for i, item in enumerate(items, 1):
         file_id = item.get("id") or item.get("path_lower", "")
-        safe = "".join(c for c in file_id if c.isalnum())[:16]
-        local = base / f"{safe}_{item.get('name') or 'photo'}"
+        local = base / mirror_filename(
+            "dropbox", file_id, item.get("name") or "photo",
+            account_id=account_id)
         id_map[str(local)] = file_id
         paths.append(str(local))
         modified = _iso_epoch(item.get("server_modified") or
@@ -1394,7 +1910,8 @@ def dropbox_mirror(log=print, limit=0, progress=None, stats_out=None):
             skipped += 1
         else:
             try:
-                dropbox_download(file_id, local)
+                dropbox_download(file_id, local,
+                                 account_id=account_id)
                 downloaded += 1
                 if modified:
                     try:
@@ -1415,3 +1932,45 @@ def dropbox_mirror(log=print, limit=0, progress=None, stats_out=None):
                           "skipped_unchanged": skipped, "failed": failed,
                           "complete": not limit and failed == 0})
     return paths, id_map
+
+
+# ------------------------------------------------- per-account dispatch
+_LISTERS = {"google": drive_list_images,
+            "microsoft": onedrive_list_images,
+            "dropbox": dropbox_list_images}
+_MIRRORS = {"google": drive_mirror, "microsoft": onedrive_mirror,
+            "dropbox": dropbox_mirror}
+_DOWNLOADERS = {"google": drive_download,
+                "microsoft": onedrive_download,
+                "dropbox": dropbox_download}
+_DELETERS = {"google": drive_delete, "microsoft": onedrive_delete,
+             "dropbox": dropbox_delete}
+
+
+def list_images(service, account_id=MAIN_ACCOUNT, log=print,
+                limit=0):
+    return _LISTERS[service](log=log, limit=limit,
+                             account_id=account_id)
+
+
+def mirror_account(service, account_id=MAIN_ACCOUNT, log=print,
+                   limit=0, progress=None, stats_out=None):
+    return _MIRRORS[service](log=log, limit=limit,
+                             progress=progress,
+                             stats_out=stats_out,
+                             account_id=account_id)
+
+
+def download_copy(service, cloud_id, dest, account_id=None):
+    return _DOWNLOADERS[service](cloud_id, dest,
+                                 account_id=account_id)
+
+
+def delete_copy(service, cloud_id, approved=False, account_id=None,
+                permanent=False):
+    if service == "google":
+        return drive_delete(cloud_id, approved=approved,
+                            permanent=permanent,
+                            account_id=account_id)
+    return _DELETERS[service](cloud_id, approved=approved,
+                              account_id=account_id)

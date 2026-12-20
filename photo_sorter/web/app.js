@@ -559,11 +559,12 @@ async function openCloudAccounts(focusId = "") {
     toast(e.message, "error");
   }
 }
-async function connectCloud(prov, mode = "regular") {
+async function connectCloud(prov, mode = "regular", opts = {}) {
   const regular = mode !== "advanced";
   const rclone = cloudState?.rclone || {};
   const answer = await askConfirm({
-    title: `🔐 לחבר את ${prov.name}?`,
+    title: opts.add ? `🔐 להוסיף חשבון ${prov.name} נוסף?`
+      : `🔐 לחבר את ${prov.name}?`,
     text: regular
       ? "חיבור רגיל בלחיצה: ייפתח דפדפן לאישור מול השירות. " +
         "מסך האישור יגיד rclone — זה הלקוח המובנה שמחבר בלי " +
@@ -573,7 +574,9 @@ async function connectCloud(prov, mode = "regular") {
           : "אם rclone לא קיים במחשב, הגלריה תוריד אותו רשמית " +
             "פעם אחת באישור הזה. ") +
         "הגלריה לא מקבלת את הסיסמה שלך, והחיבור לא מוריד שום " +
-        "תמונה למחשב."
+        "תמונה למחשב." +
+        (opts.add ? " אם הדפדפן מחובר לחשבון הקיים, החלף חשבון " +
+          "במסך האישור — החשבון הקיים לא ינותק ולא ישתנה." : "")
       : "חיבור מתקדם עם ה-Client ID האישי ששמרת. ייפתח דפדפן " +
         "לאישור מול השירות, בלי הורדת תמונות.",
     okText: "כן, פתח דפדפן לחיבור"});
@@ -581,11 +584,141 @@ async function connectCloud(prov, mode = "regular") {
   try {
     const r = await api("/api/cloud/connect", {method: "POST",
       body: JSON.stringify({service: prov.service, mode,
-                            confirm: true})});
+        account_id: opts.accountId || "", add: !!opts.add,
+        confirm: true})});
     if (r.error) return toast(r.error, "error");
     $("#cloud-dialog").hidden = true;
     renderJob(r.job); pollJob(r.job.id);
   } catch (e) { toast(e.message, "error"); }
+}
+/* 2.2.0 phones card: ADB status, every phone + state, instructions,
+   Wi-Fi ADB, install only when ADB truly missing. */
+function renderPhonesCard(wrap) {
+  const phones = cloudState.phones || {};
+  const adb = phones.adb || {};
+  const card = document.createElement("section");
+  card.className = "cloud-provider phones-card";
+  card.id = "cloud-phones";
+  const ready = phones.ready_count || 0;
+  const status = !adb.found ? ["off", "○ ADB לא נמצא במחשב"]
+    : ready ? ["ok", `● ${ready} טלפון/ים מוכנים`]
+    : (phones.devices || []).length ? ["off", "○ מחכה לאישור בטלפון"]
+    : ["off", "○ לא מחובר טלפון"];
+  card.innerHTML =
+    `<div class="cloud-head"><span class="cloud-icon">📱</span>` +
+    `<h3>טלפונים (ADB) — אפשר כמה במקביל</h3>` +
+    `<span class="cloud-pill ${status[0]}">${status[1]}</span></div>` +
+    `<p class="cloud-desc">${esc(phones.summary || "")}</p>` +
+    (adb.found
+      ? `<div class="cloud-evidence">✅ ADB קיים במחשב: ` +
+        `<span dir="ltr">${esc(adb.path)}</span> (${esc(adb.source)})` +
+        ` — משתמשים בקיים, לא מורידים כלום.</div>`
+      : `<div class="cloud-evidence">🔎 לא נמצא ADB בכל המחשב ` +
+        `(נבדקו: ${esc((adb.searched || []).join(", "))}). ` +
+        `רק אז אפשר להתקין בלחיצה אחת.</div>`) +
+    (phones.error ? `<div class="cloud-evidence">⚠️ ${esc(phones.error)}</div>` : "");
+  const list = document.createElement("div");
+  list.className = "cloud-accounts-list";
+  for (const dev of phones.devices || []) {
+    const row = document.createElement("div");
+    row.className = "cloud-account-row";
+    row.innerHTML =
+      `<div class="cloud-account-main"><b>📱 ${esc(dev.label)}</b>` +
+      ` · <span dir="ltr">${esc(dev.serial)}</span> · ${esc(dev.connection)}` +
+      `<br>${esc(dev.state_label)}` +
+      `<br><span class="cloud-account-sub">${esc(dev.action)}</span></div>`;
+    const rowActions = document.createElement("div");
+    rowActions.className = "cloud-actions";
+    if (dev.ready) {
+      const scanBtn = document.createElement("button");
+      scanBtn.className = "soft-btn";
+      scanBtn.textContent = "🔎 אתר תמונות בטלפון הזה";
+      scanBtn.onclick = () => startScan("phone", {serial: dev.serial});
+      rowActions.appendChild(scanBtn);
+    }
+    row.appendChild(rowActions);
+    list.appendChild(row);
+  }
+  if (!(phones.devices || []).length && adb.found) {
+    list.innerHTML = `<p class="cloud-desc">אין טלפון מחובר כרגע. ` +
+      `חבר USB עם USB debugging ואשר RSA בטלפון, או חבר ב-Wi-Fi למטה.</p>`;
+  }
+  card.appendChild(list);
+  const actions = document.createElement("div");
+  actions.className = "cloud-actions";
+  const checkBtn = document.createElement("button");
+  checkBtn.className = "primary-btn";
+  checkBtn.textContent = "🔁 בדוק שוב / חבר טלפון";
+  checkBtn.onclick = async () => {
+    try {
+      cloudState.phones = await api("/api/phones");
+      cloudState.adb = cloudState.phones.adb;
+      renderCloudAccounts("phones");
+      toast(cloudState.phones.summary);
+    } catch (e) { toast(e.message, "error"); }
+  };
+  actions.appendChild(checkBtn);
+  if (ready) {
+    const allBtn = document.createElement("button");
+    allBtn.className = "soft-btn";
+    allBtn.textContent = "🔎 אתר תמונות בכל הטלפונים";
+    allBtn.onclick = () => startScan("phone");
+    actions.appendChild(allBtn);
+  }
+  if (!adb.found) {
+    const installBtn = document.createElement("button");
+    installBtn.className = "soft-btn";
+    installBtn.textContent = "📱 התקן ADB בלחיצה אחת";
+    installBtn.onclick = () => installAdb(installBtn);
+    actions.appendChild(installBtn);
+  }
+  card.appendChild(actions);
+  const help = document.createElement("details");
+  help.className = "cloud-advanced";
+  help.innerHTML = "<summary>איך מחברים טלפון? (USB debugging, אישור RSA, Wi-Fi)</summary>" +
+    `<ol class="cloud-steps">${(phones.instructions || [])
+      .map((step) => `<li>${esc(step)}</li>`).join("")}</ol>`;
+  const wifi = document.createElement("div");
+  wifi.className = "cloud-setup";
+  wifi.innerHTML =
+    `<label>כתובת חיבור Wi-Fi (IP:port ממסך Wireless debugging)` +
+    `<input dir="ltr" autocomplete="off" data-wifi-address ` +
+    `placeholder="192.168.1.20:37123"></label>` +
+    `<label>כתובת צימוד (רק בפעם הראשונה, Pair with pairing code)` +
+    `<input dir="ltr" autocomplete="off" data-wifi-pair-address ` +
+    `placeholder="192.168.1.20:40231"></label>` +
+    `<label>קוד צימוד (6 ספרות, לא נשמר)` +
+    `<input dir="ltr" autocomplete="off" inputmode="numeric" ` +
+    `data-wifi-pair-code placeholder="123456"></label>`;
+  const wifiBtn = document.createElement("button");
+  wifiBtn.className = "soft-btn";
+  wifiBtn.textContent = "📶 חבר ב-Wi-Fi ADB";
+  wifiBtn.onclick = async () => {
+    const address = wifi.querySelector("[data-wifi-address]").value.trim();
+    if (!address) return toast("הזן כתובת חיבור IP:port מהטלפון", "error");
+    const answer = await askConfirm({
+      title: "📶 לחבר טלפון ב-Wi-Fi ADB?",
+      text: "הטלפון והמחשב חייבים להיות על אותה רשת Wi-Fi, " +
+        "ו-Wireless debugging דולק בטלפון. קוד הצימוד משמש " +
+        "פעם אחת ולא נשמר.",
+      okText: "כן, חבר"});
+    if (!answer) return;
+    try {
+      cloudState.phones = await api("/api/phones/connect-wifi", {
+        method: "POST", body: JSON.stringify({
+          address,
+          pair_address: wifi.querySelector("[data-wifi-pair-address]").value.trim(),
+          pair_code: wifi.querySelector("[data-wifi-pair-code]").value.trim(),
+          confirm: true})});
+      toast((cloudState.phones.log || []).join(" · ") ||
+        cloudState.phones.summary);
+      renderCloudAccounts("phones");
+    } catch (e) { toast(e.message, "error"); }
+  };
+  wifi.appendChild(wifiBtn);
+  help.appendChild(wifi);
+  card.appendChild(help);
+  wrap.appendChild(card);
 }
 function renderCloudAccounts(focusId = "") {
   const wrap = $("#cloud-providers");
@@ -600,13 +733,15 @@ function renderCloudAccounts(focusId = "") {
       "חבר אותו כאן כדי שהגלריה תראה את התמונות שם ותדע לאן מחיקה " +
       "מתפשטת. החיבור עצמו לא מוריד שום תמונה למחשב.";
   }
+  renderPhonesCard(wrap);
   for (const prov of cloudState.providers || []) {
     const card = document.createElement("section");
     card.className = "cloud-provider" +
       (prov.needs_attention ? " attention" : "") +
       (prov.id === focusId ? " focus" : "");
     card.id = `cloud-${prov.id}`;
-    const status = prov.connected ? ["ok", "● מחובר"] :
+    const status = prov.connected
+      ? ["ok", `● מחובר (${prov.accounts_count || 1} חשבון/ות)`] :
       prov.manual ? ["manual", "ידני · אין API חיצוני"] :
       ["off", "○ לא מחובר"];
     const steps = (prov.setup_steps || []).map(
@@ -615,12 +750,9 @@ function renderCloudAccounts(focusId = "") {
       `<div class="cloud-head"><span class="cloud-icon">${esc(prov.icon)}</span>` +
       `<h3>${esc(prov.name)}</h3>` +
       `<span class="cloud-pill ${status[0]}">${status[1]}</span></div>` +
-      `<p class="cloud-desc">${esc(prov.description)}</p>` +
+      `<p class="cloud-desc">${esc(prov.desc)}</p>` +
       (prov.detected_evidence
         ? `<div class="cloud-evidence">🔎 ${esc(prov.detected_evidence)}</div>` : "") +
-      (prov.connected && (prov.account_name || prov.account_email)
-        ? `<div class="cloud-account">👤 ${esc(prov.account_name || "")}` +
-          `${prov.account_email ? ` · <span dir="ltr">${esc(prov.account_email)}</span>` : ""}</div>` : "") +
       `<div class="cloud-perms">` +
       `<p class="cloud-perm">${prov.can_read ? "✅" : "🚫"} ${esc(prov.read_label)}</p>` +
       `<p class="cloud-perm">${prov.can_delete ? "🗑️" : "🚫"} ${esc(prov.delete_label)}</p></div>` +
@@ -637,7 +769,7 @@ function renderCloudAccounts(focusId = "") {
       addBtn("↗ פתח את הענן בדפדפן", "soft-btn",
         () => window.open(prov.setup_url, "_blank", "noopener"));
     }
-    if (prov.service) {
+    if (prov.service && !prov.shares_service) {
       const advanced = document.createElement("details");
       advanced.className = "cloud-advanced";
       advanced.innerHTML = "<summary>מתקדם בלבד: Client ID אישי " +
@@ -678,35 +810,26 @@ function renderCloudAccounts(focusId = "") {
       if (prov.advanced_configured) {
         const advBtn = document.createElement("button");
         advBtn.className = "soft-btn";
-        advBtn.textContent = "חבר עם ה-Client ID שלי (מתקדם)";
+        advBtn.textContent = prov.connected
+          ? "➕ הוסף חשבון נוסף עם ה-Client ID שלי (מתקדם)"
+          : "חבר עם ה-Client ID שלי (מתקדם)";
         advActions.appendChild(advBtn);
-        advBtn.onclick = () => connectCloud(prov, "advanced");
+        advBtn.onclick = () => connectCloud(prov, "advanced",
+          {add: !!prov.connected});
       }
     }
-    if (prov.service) {
-      addBtn(prov.connected ? "🔁 חבר מחדש רגיל בדפדפן" :
-        "🔐 חבר חשבון רגיל בדפדפן — בלי Client ID",
-        "primary-btn", () => connectCloud(prov, "regular"));
+    if (prov.service && !prov.shares_service) {
+      addBtn(prov.connected
+          ? "➕ הוסף חשבון נוסף רגיל בדפדפן — בלי Client ID"
+          : "🔐 חבר חשבון רגיל בדפדפן — בלי Client ID",
+        "primary-btn", () => connectCloud(prov, "regular",
+          {add: !!prov.connected}));
       if (prov.connected) {
-        addBtn("🔎 אתר תמונות בענן (בלי להוריד)", "soft-btn",
-          () => startScan({ "google-drive": "cloud_drive",
+        addBtn("🔎 אתר תמונות בכל החשבונות (בלי להוריד)",
+          "soft-btn",
+          () => startScan({"google-drive": "cloud_drive",
             onedrive: "cloud_onedrive",
             dropbox: "cloud_dropbox"}[prov.id] || "all"));
-        addBtn("נתק חשבון", "soft-btn danger-text", async () => {
-          const answer = await askConfirm({
-            title: `לנתק את ${prov.name}?`,
-            text: "הניתוק מוחק רק את טוקן החיבור מהמחשב הזה. " +
-                  "שום תמונה בענן לא נמחקת ולא משתנה.",
-            okText: "כן, נתק"});
-          if (!answer) return;
-          try {
-            cloudState = await api("/api/cloud/disconnect",
-              {method: "POST", body: JSON.stringify({
-                service: prov.service, confirm: true})});
-            toast(`נותק: ${prov.name}. תמונות הענן לא נגעו.`);
-            renderCloudAccounts(prov.id);
-          } catch (e) { toast(e.message, "error"); }
-        });
       }
     }
     if (prov.id === "google-photos") {
@@ -719,6 +842,88 @@ function renderCloudAccounts(focusId = "") {
     if (prov.manual && prov.id !== "google-photos") {
       addBtn("📱 סרוק את הטלפון ב-ADB", "soft-btn",
         () => startScan("phone"));
+    }
+    /* 2.2.0: every connected account its own row + actions. */
+    if (prov.service && (prov.accounts || []).length) {
+      const list = document.createElement("div");
+      list.className = "cloud-accounts-list";
+      for (const acct of prov.accounts) {
+        const row = document.createElement("div");
+        row.className = "cloud-account-row";
+        const method = acct.method === "rclone"
+          ? "חיבור רגיל דרך rclone"
+          : acct.method === "advanced" ? "חיבור מתקדם (Client ID שלך)"
+          : acct.method === "both" ? "רגיל + מתקדם" : "";
+        row.innerHTML =
+          `<div class="cloud-account-main"><b>👤 ${esc(acct.display_name)}</b>` +
+          (acct.email && acct.email !== acct.display_name
+            ? ` · <span dir="ltr">${esc(acct.email)}</span>` : "") +
+          (acct.name && acct.name !== acct.display_name
+            ? `<br><span class="cloud-account-sub">${esc(acct.name)}</span>` : "") +
+          `<br><span class="cloud-account-sub">${acct.connected ? "● מחובר" : "○ לא מחובר"}` +
+          `${method ? ` · ${esc(method)}` : ""} · מקור נפרד באינדקס</span></div>`;
+        if (!prov.shares_service) {
+          const rowActions = document.createElement("div");
+          rowActions.className = "cloud-actions";
+          const mk = (text, cls, fn) => {
+            const b = document.createElement("button");
+            b.className = cls; b.textContent = text; b.onclick = fn;
+            rowActions.appendChild(b);
+          };
+          if (acct.connected) {
+            mk("🔎 אתר תמונות בחשבון הזה", "soft-btn", () =>
+              startScan({"google-drive": "cloud_drive",
+                onedrive: "cloud_onedrive",
+                dropbox: "cloud_dropbox"}[prov.id] || "all",
+                {cloud_account_id: acct.id,
+                 cloud_service: prov.service}));
+          }
+          mk("🔁 חבר מחדש", "soft-btn", () =>
+            connectCloud(prov,
+              acct.method === "advanced" ? "advanced" : "regular",
+              {accountId: acct.id}));
+          mk("✏️ שם תצוגה", "soft-btn", async () => {
+            const label = prompt(
+              "שם תצוגה לחשבון הזה (כדי להבדיל בין חשבונות):",
+              acct.label || acct.display_name || "");
+            if (label === null) return;
+            try {
+              cloudState = await api("/api/cloud/rename", {
+                method: "POST", body: JSON.stringify({
+                  service: prov.service, account_id: acct.id,
+                  label, confirm: true})});
+              renderCloudAccounts(prov.id);
+            } catch (e) { toast(e.message, "error"); }
+          });
+          mk("נתק חשבון זה", "soft-btn danger-text", async () => {
+            const answer = await askConfirm({
+              title: `לנתק את ${acct.display_name}?`,
+              text: "הניתוק מוחק רק את החיבור של החשבון הזה " +
+                "מהמחשב. חשבונות אחרים של אותו שירות לא " +
+                "משתנים, ושום תמונה בענן לא נמחקת.",
+              okText: "כן, נתק חשבון זה"});
+            if (!answer) return;
+            try {
+              cloudState = await api("/api/cloud/disconnect", {
+                method: "POST", body: JSON.stringify({
+                  service: prov.service, account_id: acct.id,
+                  confirm: true})});
+              toast(`נותק: ${acct.display_name}. שאר החשבונות לא נגעו.`);
+              renderCloudAccounts(prov.id);
+            } catch (e) { toast(e.message, "error"); }
+          });
+          row.appendChild(rowActions);
+        }
+        list.appendChild(row);
+      }
+      if (prov.shares_service) {
+        const note = document.createElement("p");
+        note.className = "cloud-desc";
+        note.textContent = "אלה אותם חשבונות Google מהכרטיס " +
+          "Google Drive למעלה — הוסף/נתק שם.";
+        list.appendChild(note);
+      }
+      card.appendChild(list);
     }
     card.appendChild(actions);
     if (advancedEl) card.appendChild(advancedEl);
@@ -777,12 +982,12 @@ $$("[data-close]").forEach((el) => {
 });
 
 let jobTimer = null;
-async function startScan(kind) {
+async function startScan(kind, extra = {}) {
   const providerId = CLOUD_SCAN_PROVIDER[kind];
   if (providerId) {
     try { await fetchCloudAccounts(); } catch (e) { /* try scan anyway */ }
     const prov = cloudProvider(providerId);
-    if (prov && !prov.connected) {
+    if (prov && !prov.connected && !extra.cloud_account_id) {
       toast(`${prov.name} עדיין לא מחובר — פותח חיבור חשבונות`, "error");
       openCloudAccounts(providerId);
       return;
@@ -800,7 +1005,7 @@ async function startScan(kind) {
     allow_download: $("#opt-download").checked,
     user_only: $("#opt-user-only").checked,
     videos: $("#opt-videos").checked,
-    folder: path, source: path,
+    folder: path, source: path, ...extra,
   };
   // Auth jobs stay direct; every scan starts as discovery
   // (metadata only), then the user approves sources for deep scan.
@@ -938,6 +1143,12 @@ $("#sources-btn").onclick = async () => {
         ? `📱 ADB קיים במחשב: ${r.adb_path} (${r.adb_source}) — לא הורד כלום`
         : "📱 לא נמצא ADB בכל המחשב (PATH, רישום, SDK, תיקיות משתמש)",
       "",
+      ...((r.phones?.devices || []).length
+        ? ["טלפונים מחוברים:",
+           ...r.phones.devices.map((d) =>
+             `• 📱 ${d.label} (${d.serial}) — ${d.state_label}`),
+           ""]
+        : ["לא מחובר טלפון ב-ADB — חבר ממסך ☁️ חיבור חשבונות.", ""]),
       ...r.report.local_folders.map((f) => `• ${f.label}: ${f.path}`),
       ...(r.report.phone_apps.length
         ? ["", "אפליקציות גיבוי בטלפון:",
@@ -1016,6 +1227,14 @@ async function showApproval() {
         btn.className = "primary-btn adb-install-btn";
         btn.textContent = "📱 לא נמצא ADB במחשב — התקן בלחיצה אחת";
         btn.onclick = () => installAdb(btn);
+        div.appendChild(document.createElement("br"));
+        div.appendChild(btn);
+      }
+      if (u.action === "connect_phone") {
+        const btn = document.createElement("button");
+        btn.className = "primary-btn adb-install-btn";
+        btn.textContent = "📱 חיבור טלפונים / בדוק שוב";
+        btn.onclick = () => openCloudAccounts("phones");
         div.appendChild(document.createElement("br"));
         div.appendChild(btn);
       }

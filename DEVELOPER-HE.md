@@ -509,3 +509,82 @@ placeholder ב-`stat`. שום קובץ ענן לא נפתח לצורך סיוו�
   `~/tools`, `~/bin`, `C:\rclone`, וב-`ensure_rclone` גם
   `_rclone_deep_search` מוגבל-זמן בתיקיות משתמש (מטמון שלילי
   10 דקות; `find_rclone` נשאר מהיר ל-accounts_state).
+
+
+## 2.2.0 — כמה חשבונות ענן + כמה טלפונים במקביל
+
+### חשבונות מרובים (`cloud.py`)
+- עד 2.1.2: חשבון אחד לכל שירות (remote יחיד
+  `photo_gallery_*`, טוקן יחיד, מקור יחיד). מ-2.2.0: כמה
+  חשבונות Microsoft/Google/Dropbox במקביל, רגיל בלחיצה דרך
+  rclone (בלי Azure/כרטיס/Client ID) או מתקדם עם Client ID
+  אישי (טוקן נפרד לכל חשבון ב-`tokens.json` במבנה
+  `{service: {accounts: {id: token}}}`; מבנה שטוח ישן נקרא
+  כחשבון הראשון).
+- **מיגרציה:** החשבון הראשון הוא `main` ושומר את שמות 2.1.x
+  בדיוק — remote `photo_gallery_onedrive`, מקור אינדקס
+  `onedrive`, מראה `cloud_mirror/onedrive`, ו-`cloud_id`
+  בפורמט `rclone:<path>`. `_ensure_registry()` מגלה remote/
+  טוקן קיים ורושם אותו ב-`~/.photo_sorter/cloud_accounts.json`
+  כחשבון ראשון, בלי לגעת ב-remote עצמו. עדכון לעולם לא מנתק
+  חיבור קיים.
+- חשבון נוסף: id אקראי `acct-xxxxxx` (לא ממוחזר), remote
+  `photo_gallery_<svc>_acct_xxxxxx`, מקור
+  `onedrive:acct-xxxxxx` / `google-drive:acct-...` /
+  `dropbox:acct-...`, מראה `cloud_mirror/onedrive-acct-...`,
+  ו-`cloud_id` בפורמט `rclone:acct-xxxxxx:<path>`. כך אותה
+  תמונה בשני חשבונות היא שני עותקים נפרדים באינדקס, באישור
+  מקורות (אישור ענן נפרד לכל מקור-חשבון), בסימון נעלמות
+  (`scan_files` לפי source מדויק) ובמחיקה (הולכת רק לחשבון
+  של העותק; `_rclone_delete/download` מסרבים חשבון לא תואם).
+  לעולם אל תחזור ל-fallback לחשבון אחר של אותו שירות:
+  `_require_account_connection` נכשל בקול אם החשבון הספציפי
+  לא מחובר.
+- `connect(service, mode, account_id=None, add=False)`:
+  בלי כלום = ראשון (התנהגות ישנה), `add=True` = חשבון חדש,
+  `account_id` = חיבור מחדש של אותו חשבון. כשל בחיבור משחזר
+  את `rclone.conf` הקודם — חשבונות אחרים לא נגעו.
+  `disconnect(service, account_id)` מנתק רק חשבון אחד.
+  שם/מייל: מטוקן מתקדם, או best-effort מטענות JWT של
+  Microsoft ב-remote; אחרת "חשבון N" + שם תצוגה שהמשתמש
+  קובע (`rename_account`, נשמר ב-registry המקומי בלבד).
+- `core.parse_cloud_source/is_cloud_source` הם מקור האמת
+  לפענוח מקור-חשבון; `cloud.source_label` נותן תווית עם שם
+  החשבון. `accounts_state` מחזיר `accounts[]` לכל ספק;
+  Google Photos חולק את חשבונות Google (קריאה בלבד בכרטיס).
+- CLI: `cloud-auth <svc> --add|--account <id>`,
+  `cloud-disconnect <svc> --account <id>`,
+  `cloud-scan <svc> [--account <id>]` (ברירת מחדל: כל
+  החשבונות, כל אחד בנפרד), `cloud-accounts` מפרט חשבונות.
+
+### טלפונים מרובים (`sources.py`)
+- עד 2.1.2 נסרק רק `devices[0]` ומצבי unauthorized/offline
+  הוסתרו. מ-2.2.0 `sources.phones_state()` מחזיר ADB
+  (קיים-קודם כמו 2.0.0 + נתיב/מקור/מה נבדק) וכל טלפון
+  מ-`adb devices -l` עם serial/דגם/USB-Wi-Fi/סטטוס
+  (`device`/`unauthorized`/`offline`/...) + פעולה בעברית לכל
+  מצב + הוראות (USB debugging, RSA, Wi-Fi). דגמים נשמרים
+  ב-`~/.photo_sorter/phones.json` לתוויות מקור.
+- כל טלפון מקור `adb:<serial>` + מראה `phone_mirror/<serial>`
+  (כבר היה; עכשיו איתור/סריקה/אישור/נעלמות/מחיקה עוברים על
+  **כל** הטלפונים המוכנים, או אחד ספציפי ב-`options.serial`).
+  מחיקה מכל המקורות מוחקת כל עותק מהטלפון שלו; CLI
+  `adb-delete`/`adb-pull` עם כמה טלפונים דורש `--serial`.
+  אותו טלפון ב-USB וב-Wi-Fi = שני serial-ים ב-ADB; התיעוד
+  אומר לסרוק אחד.
+- Wi-Fi ADB: `adb_connect_wifi(address, pair_address,
+  pair_code)` — צימוד אנדרואיד 11+ (`adb pair`) ואז
+  `adb connect`; הקוד משמש פעם אחת ולא נשמר/נרשם. כתובות
+  מאומתות `host:port` לפני הרצה.
+- UI: כרטיס טלפונים בראש מסך החשבונות (סטטוס, רשימה,
+  הוראות מקופלות, Wi-Fi, בדוק שוב, התקנת ADB רק אם חסר),
+  שורת חשבון לכל חשבון ענן עם איתור/חבר-מחדש/שם/נתק-זה,
+  וכפתור "הוסף חשבון נוסף". API: `GET /api/phones`,
+  `POST /api/phones/connect-wifi`, `POST /api/cloud/connect
+  {account_id, add}`, `disconnect {account_id}`,
+  `POST /api/cloud/rename` — כולם עם `confirm` מפורש.
+- בדיקה יבשה 2.2.0: rclone/ADB מדומים, שני חשבונות לאותו
+  שירות עם אותה תמונה, ניתוק אחד לא פוגע בשני, מיגרציית
+  חיבור 2.1.2, שני טלפונים מוכנים + unauthorized, Wi-Fi,
+  איתור/אישור/עומק לחשבון אחד ולשני טלפונים, מחיקה לכל
+  מקור, ו-HTTP smoke. בלי תמונות/חשבונות אמיתיים.

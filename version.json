@@ -1,5 +1,5 @@
 {
-  "version": "2.1.2",
+  "version": "2.2.0",
   "zip_url": "https://github.com/haimferster-cloud/photo-sorter-updates/archive/refs/heads/main.zip",
-  "changelog": "תיקון התקנת rclone לחיבור OneDrive: ב-2.1.1, כש-rclone לא היה במחשב, ההורדה הרשמית חזרה עם HTTP 403 ולא נפתח חלון Microsoft. עכשיו ההורדה שולחת User-Agent של דפדפן, ואם האתר הרשמי עדיין חוסם מנסים את מראת GitHub הרשמית של rclone ואז WinGet (Rclone.Rclone). גם החיפוש אחרי rclone קיים הורחב (WinGet Packages, Scoop, Chocolatey, PATH מהרישום ותיקיות משתמש), אז rclone שכבר במחשב נמצא בלי הורדה."
+  "changelog": "כמה חשבונות במקביל וכמה טלפונים במקביל: אפשר לחבר כמה חשבונות Microsoft/OneDrive, Google Drive ו-Dropbox בלחיצה רגילה דרך rclone (בלי Azure/כרטיס/Client ID) — כל חשבון רשום בנפרד עם שם/מייל, כפתור הוסף חשבון נוסף, ניתוק נפרד, ומקור נפרד באינדקס ובאישור מקורות, בלי לערבב עותקים בין חשבונות. החיבור הקיים מ-2.1.2 עובר אוטומטית לחשבון הראשון ולא מתנתק. וגם טלפונים: מסך החשבונות מראה ADB קיים/לא + נתיב, כל טלפון מחובר עם סטטוס מוכן/unauthorized/offline ומה לעשות, הוראות USB debugging ואישור RSA, חיבור Wi-Fi ADB, בדוק שוב, והתקנת ADB רק אם באמת אין. כל טלפון מקור נפרד לפי serial/שם לסריקה ולמחיקה."
 }
