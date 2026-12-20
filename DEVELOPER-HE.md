@@ -588,3 +588,32 @@ placeholder ב-`stat`. שום קובץ ענן לא נפתח לצורך סיוו�
   חיבור 2.1.2, שני טלפונים מוכנים + unauthorized, Wi-Fi,
   איתור/אישור/עומק לחשבון אחד ולשני טלפונים, מחיקה לכל
   מקור, ו-HTTP smoke. בלי תמונות/חשבונות אמיתיים.
+
+## 2.2.1 — דיאלוג אישור ריק: איתור 0 לא דורס ולא נעלם
+
+- באג: איתור שהחזיר 0 (טלפון מוכן / חשבון ענן / היקף לא מוכר)
+  שמר תוכנית ריקה מעל תוכנית טובה, ו-`showApproval` הציג
+  "אותרו 0" + רשימת מקורות ריקה, למרות אינדקס מלא.
+- `sources.adb_phone_inventory`: שורש `/sdcard/` (trailing
+  slash — `/sdcard` הוא symlink ל-`/storage/emulated/0`
+  בסמסונג/toybox find עלול לא לרדת בו), קבוצת `-iname`
+  בסוגריים `\( ... \)`, בלי `2>/dev/null` (returncode/stderr
+  נרשמים), סינון סיומות חוזר בפייתון, וב-0 fallback ל-plain
+  find על `/storage/emulated/0/` + `PHONE_KNOWN_DIRS`.
+  dedupe מנרמל `/storage/emulated/0/X` ל-`/sdcard/X`.
+- `webapp._discover`: נרמול scope aliases, scope לא מוכר =
+  `all` עם אזהרה (לא תוכנית ריקה); תיקייה נסרקת רק כשנתיב
+  לא ריק (`Path("")` הוא `.`); כל מקור שהחזיר 0 (pc / טלפון
+  מוכן / כל חשבון ענן בנפרד / serial מבוקש לא מוכן) נכנס
+  ל-`unavailable` עם סיבה+action. מראת Wi-Fi serial מנוקה
+  מתווים לא חוקיים ל-Windows (מקור נשאר `adb:<serial>`).
+- תוכנית ריקה לא דורסת תוכנית קודמת עם items: נשמר
+  `last_empty_discovery {scope, unavailable, indexed_total}`
+  על התוכנית הקודמת, המקורות הקודמים נשארים לאישור.
+  `plan_state` מחזיר `indexed_total/indexed_sources` תמיד;
+  הדיאלוג מציג אותם, סיבות לכל מקור ריק, כפתור איתור-בכל-
+  המקורות, ו-approve-ok מושבת בלי מקור מסומן.
+  `approve_plan` מסרב תוכנית בלי items.
+- בדיקה יבשה 2.2.1: ADB מדומה (/sdcard 0+שגיאה → fallback
+  מוצא), תוכנית טובה + איתור טלפון ריק (נשמרת+סיבה), scope
+  לא מוכר, חשבון OneDrive ריק, approve ריק נדחה.

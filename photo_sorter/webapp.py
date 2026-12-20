@@ -789,23 +789,66 @@ class Gallery:
         from .pipeline import WorkQueue
         return WorkQueue(self.db_path)
 
+    def _indexed_sources(self):
+        """{source_id: count} already in the gallery index.
+
+        2.2.1: the approval dialog must never look like the gallery
+        is empty just because one discovery returned 0 -- it shows
+        what is already indexed (e.g. 2,803 photos) alongside."""
+        counts = {}
+        try:
+            for photo in self._index().existing_map().values():
+                if photo.missing:
+                    continue
+                src = photo.effective_source()
+                counts[src] = counts.get(src, 0) + 1
+        except Exception:
+            pass
+        return [{"id": src, "label": source_label(src), "count": n}
+                for src, n in sorted(counts.items(),
+                                     key=lambda kv: -kv[1])]
+
     def plan_state(self):
         queue = self._queue()
         saved = queue.load_plan()
         counts = queue.counts()
+        indexed = self._indexed_sources()
+        indexed_total = sum(s["count"] for s in indexed)
         if not saved:
-            return {"plan": None, "approved": [], "queue": counts}
+            return {"plan": None, "approved": [], "queue": counts,
+                    "indexed_total": indexed_total,
+                    "indexed_sources": indexed}
         plan = saved["plan"]
         return {"plan": {k: plan.get(k) for k in
                          ("created", "scope", "summary", "sources",
-                          "unavailable")},
-                "approved": saved["approved"], "queue": counts}
+                          "unavailable", "last_empty_discovery",
+                          "indexed_total", "indexed_sources")},
+                "approved": saved["approved"], "queue": counts,
+                "indexed_total": indexed_total,
+                "indexed_sources": indexed}
 
     def _discover(self, job, options):
         """Stage 1: locate every photo in every source, metadata
         only. No file opened/hashed/downloaded/tagged."""
         from .pipeline import priority_tier, summarize_items
-        scope = options.get("scope") or "all"
+        # 2.2.1: normalize scope aliases. An unrecognized scope used
+        # to match NO source block and produce a silent 0-photo plan
+        # with an empty approval dialog.
+        scope = str(options.get("scope") or "all").strip().lower()
+        scope = {"pc": "scan_pc", "computer": "scan_pc",
+                 "adb": "phone", "phones": "phone",
+                 "folder": "scan_folder",
+                 "google-drive": "cloud_drive",
+                 "google": "cloud_drive", "drive": "cloud_drive",
+                 "onedrive": "cloud_onedrive",
+                 "microsoft": "cloud_onedrive",
+                 "dropbox": "cloud_dropbox"}.get(scope, scope)
+        if scope not in ("all", "scan_pc", "phone", "scan_folder",
+                         "takeout", "cloud_drive", "cloud_onedrive",
+                         "cloud_dropbox"):
+            job.say(f"⚠️ היקף איתור לא מוכר ({scope}) — מאתר בכל "
+                    "המקורות במקום להחזיר רשימה ריקה")
+            scope = "all"
         items, unavailable = [], []
         index = self._index()
         existing = index.existing_map()
@@ -842,6 +885,14 @@ class Gallery:
                     job.set_progress(done=len(items), found=len(items),
                                      current=str(path))
             job.say(f"מחשב: אותרו {len(items):,} תמונות (בלי לפתוח אף אחת)")
+            if not items:
+                unavailable.append({
+                    "source": "pc", "label": "💻 המחשב",
+                    "action": "rescan",
+                    "reason": "האיתור במחשב החזיר 0 תמונות הפעם. "
+                              "התמונות שכבר בגלריה לא נמחקו ולא "
+                              "הוסתרו. נסה אתר בכל המקורות שוב; "
+                              "אם זה חוזר, בדוק שהכוננים מחוברים."})
             for skipped in pc_stats.get("synced_folders_skipped", []):
                 job.say(f"⚠️ תיקייה מסונכרנת הוחרגה מסריקת המחשב "
                         f"(לא נפתחה, לא הורדה): {skipped} — "
@@ -860,9 +911,13 @@ class Gallery:
                 job.say(f"⚠️ דולגו {pc_stats['placeholder_skipped']:,} "
                         "קבצי cloud placeholder (Files On-Demand) "
                         "בלי לפתוח אותם")
-        if scope in ("all", "scan_folder", "folder", "takeout"):
-            folder = Path(options.get("folder") or
-                          options.get("source") or "").expanduser()
+        # 2.2.1: only walk a folder when a path was actually given.
+        # Path("") is Path(".") -- the install folder -- and walking
+        # it on every "all" discovery polluted/duplicated the plan.
+        _folder_raw = str(options.get("folder") or
+                          options.get("source") or "").strip()
+        if scope in ("all", "scan_folder", "takeout") and _folder_raw:
+            folder = Path(_folder_raw).expanduser()
             if folder.exists() and folder.is_dir():
                 from .core import IMAGE_EXTS, VIDEO_EXTS
                 exts = IMAGE_EXTS | (VIDEO_EXTS if options.get("videos")
@@ -914,7 +969,7 @@ class Gallery:
                                 continue
                             add(fp, src, st.st_size, st.st_mtime)
                 job.say(f"{folder}: אותרו {len(items)-base:,} תמונות")
-            elif scope in ("scan_folder", "folder", "takeout"):
+            elif scope in ("scan_folder", "takeout"):
                 raise ValueError(f"התיקייה לא קיימת: {folder}")
         if scope in ("all", "phone"):
             # 2.2.0: EVERY ready phone, each adb:<serial> source;
@@ -954,8 +1009,14 @@ class Gallery:
                                 options.get("videos")),
                             log=job.say)
                         meta = adb_phone_metadata(serial, remote)
+                        # Wi-Fi serials contain ':' -- invalid in a
+                        # Windows folder name; sanitize the mirror
+                        # folder only, source id keeps the serial.
+                        safe_serial = "".join(
+                            c if c.isalnum() or c in "._-" else "_"
+                            for c in serial)
                         dest = (self.db_path.parent
-                                / "phone_mirror" / serial)
+                                / "phone_mirror" / safe_serial)
                         for rp in remote:
                             size, mtime = meta.get(rp, (0, 0))
                             add(dest / rp.lstrip("/"),
@@ -963,6 +1024,21 @@ class Gallery:
                                 remote_path=rp)
                         job.say(f"{label} ({serial}): אותרו "
                                 f"{len(remote):,} תמונות")
+                        if not remote:
+                            # 2.2.1: a ready phone returning 0 must
+                            # be VISIBLE in the approval dialog with
+                            # what to do, never an empty list.
+                            unavailable.append({
+                                "source": dev["source_id"],
+                                "label": f"{label} ({serial})",
+                                "action": "connect_phone",
+                                "reason": "הטלפון מחובר ומוכן, אבל "
+                                          "האיתור החזיר 0 תמונות. "
+                                          "פתח את מסך הטלפון, ודא "
+                                          "שהוא לא נעול, אשר USB "
+                                          "debugging אם נשאלת, ואז "
+                                          "לחץ אתר שוב. התמונות "
+                                          "שכבר בגלריה לא נגעו."})
                     except Exception as e:
                         reason = (f"{label} דולג בסריקה הזו: {e}. "
                                   "שאר המקורות ממשיכים כרגיל.")
@@ -971,6 +1047,16 @@ class Gallery:
                             "source": dev["source_id"],
                             "label": label, "reason": reason,
                             "action": "connect_phone"})
+            elif wanted_serial and not ready:
+                reason = (f"הטלפון שבחרת ({wanted_serial}) לא מוכן "
+                          "כרגע ב-ADB. חבר אותו, אשר RSA בטלפון, "
+                          "ולחץ בדוק שוב במסך החשבונות והטלפונים. "
+                          "שאר המקורות לא נגעו.")
+                job.say(f"⚠️ {reason}")
+                unavailable.append({
+                    "source": f"adb:{wanted_serial}",
+                    "label": f"📱 טלפון {wanted_serial}",
+                    "reason": reason, "action": "connect_phone"})
             elif not any(u.get("action") == "connect_phone"
                          for u in unavailable):
                 adb = phones["adb"]
@@ -1008,7 +1094,7 @@ class Gallery:
             wanted_service = str(options.get("cloud_service") or "")
             if wanted_account and wanted_service \
                     and wanted_service != service:
-                continue
+                continue  # other services handled in their own pass
             accounts = cloud.connected_accounts(service)
             if wanted_account:
                 accounts = [a for a in accounts
@@ -1061,6 +1147,20 @@ class Gallery:
                     successes += 1
                     job.say(f"{acct_label}: אותרו "
                             f"{len(listed):,} תמונות")
+                    if not listed:
+                        # 2.2.1: a connected account listing 0 must
+                        # show in the dialog (per account), not
+                        # vanish into an empty source list.
+                        unavailable.append({
+                            "source": src, "provider": provider_id,
+                            "action": "connect_cloud",
+                            "label": acct_label,
+                            "reason": "החשבון מחובר, אבל האיתור "
+                                      "החזיר 0 תמונות מהחשבון "
+                                      "הזה. בדוק במסך ☁️ חיבור "
+                                      "חשבונות ענן שזה החשבון "
+                                      "הנכון, ואתר שוב. תמונות "
+                                      "שכבר בגלריה לא נמחקו."})
                 except Exception as e:
                     failures.append((account, e))
                     unavailable.append({
@@ -1086,15 +1186,58 @@ class Gallery:
                                         "חדשות/שונות דרך ה-API למחשב."
                                         if is_cloud else ""),
                             **s})
+        indexed = self._indexed_sources()
+        indexed_total = sum(s["count"] for s in indexed)
+        if not items and not unavailable:
+            unavailable.append({
+                "source": scope, "label": "🔎 איתור",
+                "action": "rescan",
+                "reason": "האיתור הזה החזיר 0 תמונות ולא נמצא מקור "
+                          "זמין. התמונות שכבר בגלריה נשארות כמו "
+                          "שהן. נסה אתר בכל המקורות."})
         plan = {"created": now, "scope": scope, "items": items,
                 "summary": summary, "sources": sources,
                 "unavailable": unavailable,
+                "indexed_total": indexed_total,
+                "indexed_sources": indexed,
                 "options": {k: options.get(k) for k in
                             ("clip", "vlm", "faces", "allow_download",
                              "model", "device", "videos", "user_only")}}
+        if not items:
+            # 2.2.1: an empty discovery must NOT overwrite a good
+            # previous plan (that was the empty approval dialog:
+            # 0 photos, no sources, despite a full gallery). Keep
+            # the previous sources approvable and record why this
+            # discovery was empty, per source, for the dialog.
+            queue = self._queue()
+            saved = queue.load_plan()
+            prev = (saved or {}).get("plan") or {}
+            prev_total = (prev.get("summary") or {}).get("total") or \
+                len(prev.get("items") or [])
+            if prev_total:
+                prev["last_empty_discovery"] = {
+                    "at": now, "scope": scope,
+                    "unavailable": unavailable,
+                    "indexed_total": indexed_total}
+                prev["indexed_total"] = indexed_total
+                prev["indexed_sources"] = indexed
+                queue.save_plan(prev,
+                                approved=(saved or {}).get(
+                                    "approved") or [])
+                job.set_progress(phase="מחכה לאישור מקורות",
+                                 done=0, total=0, found=0)
+                return (f"האיתור הזה החזיר 0 תמונות (ראה סיבות "
+                        f"בדיאלוג האישור), אבל בגלריה כבר יש "
+                        f"{indexed_total:,} תמונות והן לא נגעו. "
+                        f"המקורות מהאיתור הקודם ({prev_total:,} "
+                        "תמונות) נשארו לאישור.")
         self._queue().save_plan(plan, approved=[])
         job.set_progress(phase="מחכה לאישור מקורות", done=len(items),
                          total=len(items), found=len(items))
+        if not items:
+            return (f"האיתור החזיר 0 תמונות הפעם — הסיבות לכל מקור "
+                    f"מופיעות בדיאלוג האישור. בגלריה כבר יש "
+                    f"{indexed_total:,} תמונות והן לא נמחקו.")
         return (f"אותרו {summary['total']:,} תמונות בכל המקורות · "
                 f"{summary['new']:,} חדשות · {summary['changed']:,} שונו · "
                 f"{summary['unchanged']:,} ללא שינוי. "
@@ -1108,6 +1251,10 @@ class Gallery:
         if not saved:
             return {"error": "אין תוכנית גילוי. קודם אתר את כל התמונות."}
         plan = saved["plan"]
+        if not plan.get("items"):
+            return {"error": "אין תמונות בתוכנית האיתור האחרונה "
+                             "(האיתור החזיר 0). אתר בכל המקורות "
+                             "שוב — התמונות שבגלריה לא נגעו."}
         options = {**(plan.get("options") or {}), **(options or {})}
         wanted = set(sources or [])
         if not wanted:

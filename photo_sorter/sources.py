@@ -10,6 +10,7 @@ Cloud/Gallery, Dropbox, WhatsApp backup...).
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -659,6 +660,15 @@ def adb_phone_inventory(serial, adb="adb", full=True, include_videos=False,
 
     Returns list of remote paths. Uses `find` on-device; falls back to
     known dirs if find is unavailable.
+
+    2.2.1: never silently return [] for a ready phone. /sdcard is a
+    symlink on Samsung/Android (to /storage/emulated/0), and toybox
+    find does not always descend a symlinked root without a trailing
+    slash -- that made a ready SM phone discover 0 photos with an
+    empty approval dialog. Now: trailing-slash root, parenthesised
+    -iname group, stderr/returncode logged (not swallowed), extension
+    filter re-checked in Python, and a plain-find fallback over the
+    known photo dirs + /storage/emulated/0 when the first pass is 0.
     """
     exts = IMAGE_EXTS | (VIDEO_EXTS if include_videos else set())
     name_args = []
@@ -666,33 +676,75 @@ def adb_phone_inventory(serial, adb="adb", full=True, include_videos=False,
         if i:
             name_args.append("-o")
         name_args += ["-iname", f"*{ext}"]
-    roots = ["/sdcard"] if full else PHONE_KNOWN_DIRS
-    paths = []
-    for root in roots:
-        # build: find ROOT -type f \( -iname '*.jpg' -o ... \) 2>/dev/null
-        inner = " ".join(
-            a if a in ("-o", "-type", "f", "-iname") else f"'{a}'"
-            for a in ["-type", "f"] + name_args)
-        cmd = f"find {root} {inner} 2>/dev/null"
-        try:
-            r = _adb(serial, ["shell", cmd], adb=adb, timeout=1800)
-        except Exception as e:
-            log(f"{root}: שגיאה {e}")
-            continue
-        found = [ln.strip() for ln in r.stdout.splitlines() if ln.strip().startswith("/")]
-        if not include_cache:
-            found = [p for p in found
-                     if not any(part in p for part in SKIP_PHONE_PARTS)]
-        paths.extend(found)
-        log(f"{root}: {len(found)} תמונות")
-    # dedupe, keep order
-    seen, out = set(), []
-    for p in paths:
-        if p not in seen:
-            seen.add(p)
-            out.append(p)
-    return out
 
+    def run_find(root_path, grouped=True):
+        if grouped:
+            grouped_args = " ".join(
+                a if a in ("-o", "-iname") else f"'{a}'"
+                for a in name_args)
+            inner = "-type f \\(" + " " + grouped_args + " \\)"
+        else:
+            inner = "-type f"
+        cmd = f"find {root_path} {inner}"
+        r = _adb(serial, ["shell", cmd], adb=adb, timeout=1800)
+        found = []
+        for ln in r.stdout.splitlines():
+            ln = ln.strip()
+            if not ln.startswith("/"):
+                continue
+            ln = re.sub(r"/+", "/", ln)
+            if Path(ln).suffix.lower() not in exts:
+                continue
+            if not include_cache and any(
+                    part in ln for part in SKIP_PHONE_PARTS):
+                continue
+            found.append(ln)
+        err = (r.stderr or "").strip().splitlines()
+        if r.returncode != 0 or (not found and err):
+            log(f"{root_path}: find החזיר {len(found)} תמונות"
+                + (f" (שגיאה: {err[0][:160]})" if err else ""))
+        return found
+
+    roots = ["/sdcard/"] if full else [d + "/" for d in PHONE_KNOWN_DIRS]
+    paths = []
+    for root_path in roots:
+        try:
+            found = run_find(root_path)
+        except Exception as e:
+            log(f"{root_path}: שגיאה {e}")
+            found = []
+        paths.extend(found)
+        log(f"{root_path}: {len(found)} תמונות")
+    if not paths:
+        # Fallback: plain find (no -iname grouping) over the real
+        # storage path and known photo dirs, filtered in Python.
+        log("האיתור הראשון בטלפון החזיר 0 — מנסה דרך חלופית "
+            "(/storage/emulated/0 ותיקיות תמונות מוכרות)")
+        fallback_roots = ["/storage/emulated/0/"] + \
+            [d + "/" for d in PHONE_KNOWN_DIRS]
+        for root_path in fallback_roots:
+            try:
+                found = run_find(root_path, grouped=False)
+            except Exception as e:
+                log(f"{root_path}: שגיאה {e}")
+                continue
+            if found:
+                log(f"{root_path}: {len(found)} תמונות (דרך חלופית)")
+            paths.extend(found)
+            if paths and root_path.startswith("/storage/"):
+                break
+    # dedupe, keep order; /sdcard/X and /storage/emulated/0/X are
+    # the same file -- keep the /sdcard spelling for pull/delete.
+    seen, out = set(), []
+    for pth in paths:
+        key = pth
+        for prefix in ("/storage/emulated/0/", "/storage/self/primary/"):
+            if key.startswith(prefix):
+                key = "/sdcard/" + key[len(prefix):]
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
 
 def adb_phone_metadata(serial, remote_paths, adb="adb", batch=200):
     """{remote_path: (size, mtime_epoch)} via batched stat."""

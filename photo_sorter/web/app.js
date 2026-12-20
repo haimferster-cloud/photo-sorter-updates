@@ -1197,15 +1197,52 @@ function resetUiState() {
 /* ---------------------------------- approval + faces + job control */
 async function showApproval() {
   try {
-    const {plan, queue} = await api("/api/plan");
+    const {plan, queue, indexed_total, indexed_sources} =
+      await api("/api/plan");
     if (!plan) return;
     const sum = plan.summary || {};
+    const indexedTotal = indexed_total ?? plan.indexed_total ?? 0;
+    const emptyNote = plan.last_empty_discovery
+      ? " האיתור האחרון החזיר 0 תמונות (סיבות למטה), אז המקורות " +
+        "מהאיתור הקודם נשארו כאן לאישור."
+      : "";
     $("#approve-summary").textContent =
       `אותרו ${fmtNum(sum.total)} תמונות · ${fmtNum(sum.new)} חדשות · ` +
       `${fmtNum(sum.changed)} שונו · ${fmtNum(sum.unchanged)} ללא שינוי ` +
-      `(לא ייסרקו מחדש). סמן מקורות לאישור:`;
+      `(לא ייסרקו מחדש).` +
+      (indexedTotal
+        ? ` בגלריה כבר יש ${fmtNum(indexedTotal)} תמונות — הן לא ` +
+          `נמחקות ולא מוסתרות בגלל איתור ריק.`
+        : "") + emptyNote + " סמן מקורות לאישור:";
     const wrap = $("#approve-sources");
     wrap.innerHTML = "";
+    const unavailableAll = [
+      ...(plan.unavailable || []),
+      ...((plan.last_empty_discovery || {}).unavailable || []),
+    ];
+    if (!(plan.sources || []).length) {
+      /* 2.2.1: never an empty list with no explanation. */
+      const div = document.createElement("div");
+      div.className = "modal-sub unavailable-source";
+      const indexedLines = (indexed_sources ||
+        plan.indexed_sources || [])
+        .map((s) => `${s.label}: ${fmtNum(s.count)}`).join(" · ");
+      div.textContent =
+        "האיתור הזה לא מצא מקורות לאישור (0 תמונות)." +
+        (indexedTotal
+          ? ` בגלריה כבר יש ${fmtNum(indexedTotal)} תמונות` +
+            (indexedLines ? ` (${indexedLines})` : "") +
+            " — הן נשארות כמו שהן."
+          : "") +
+        " הסיבות לכל מקור למטה. אפשר לאתר בכל המקורות שוב:";
+      const btn = document.createElement("button");
+      btn.className = "primary-btn adb-install-btn";
+      btn.textContent = "🔎 אתר את כל התמונות בכל המקורות";
+      btn.onclick = () => startScan("all");
+      div.appendChild(document.createElement("br"));
+      div.appendChild(btn);
+      wrap.appendChild(div);
+    }
     for (const src of plan.sources || []) {
       const label = document.createElement("label");
       label.className = "check-line approve-source";
@@ -1218,7 +1255,7 @@ async function showApproval() {
         (src.warning ? `<br><span class="cloud-warning">${esc(src.warning)}</span>` : "");
       wrap.appendChild(label);
     }
-    for (const u of plan.unavailable || []) {
+    for (const u of unavailableAll) {
       const div = document.createElement("div");
       div.className = "modal-sub unavailable-source";
       div.textContent = `${u.label}: ${u.reason}`;
@@ -1238,6 +1275,14 @@ async function showApproval() {
         div.appendChild(document.createElement("br"));
         div.appendChild(btn);
       }
+      if (u.action === "rescan") {
+        const btn = document.createElement("button");
+        btn.className = "primary-btn adb-install-btn";
+        btn.textContent = "🔎 אתר בכל המקורות שוב";
+        btn.onclick = () => startScan("all");
+        div.appendChild(document.createElement("br"));
+        div.appendChild(btn);
+      }
       if (u.action === "connect_cloud") {
         const btn = document.createElement("button");
         btn.className = "primary-btn adb-install-btn";
@@ -1252,6 +1297,13 @@ async function showApproval() {
     $("#approve-tiers").textContent = "סדר עדיפויות: " +
       Object.keys(tiers).sort().map(
         (t) => `${labels[t] || t}: ${fmtNum(tiers[t])}`).join(" · ");
+    const syncApproveBtn = () => {
+      $("#approve-ok").disabled =
+        !$$("#approve-sources input:checked").length;
+    };
+    $$("#approve-sources input").forEach((el) =>
+      el.addEventListener("change", syncApproveBtn));
+    syncApproveBtn();
     $("#approve-dialog").hidden = false;
   } catch (e) { toast(e.message, "error"); }
 }
