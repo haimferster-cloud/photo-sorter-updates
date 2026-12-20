@@ -538,12 +538,18 @@ function renderJob(job) {
   $("#job-hide").hidden = job.status === "running";
 }
 
+let lastLiveLoad = 0;
 function pollJob(id) {
   clearInterval(jobTimer);
   const tick = async () => {
     try {
       const {job} = await api(`/api/job?id=${id}`);
       renderJob(job);
+      if (job.status === "running" &&
+          Date.now() - lastLiveLoad > 5000) {
+        lastLiveLoad = Date.now();
+        load();  // photos appear gradually during the scan
+      }
       if (job.status !== "running") {
         clearInterval(jobTimer);
         toast(job.result || job.progress,
@@ -630,18 +636,10 @@ $("#update-btn").onclick = async () => {
     try {
       info = await api("/api/update/check");
     } catch (e) {
-      const answer = await askConfirm({
-        title: "🔄 ערוץ עדכונים",
-        text: "הדבק קישור קבוע ל-version.json (פעם אחת בלבד). " +
-              "אפשר גם תיקיית עדכונים מקומית. בלי קישור? " +
-              "גרור ZIP עדכון על update-from-zip.bat.",
-        input: {label: "קישור / נתיב תיקיית עדכונים"},
-        okText: "שמור ובדוק",
-      });
-      if (!answer || !answer.input) return;
-      await api("/api/update/set-url", {method: "POST",
-        body: JSON.stringify({url: answer.input})});
-      info = await api("/api/update/check");
+      toast("בדיקת העדכונים נכשלה — לא הצלחתי להגיע לערוץ " +
+            "העדכונים ב-GitHub. בדוק חיבור לאינטרנט ונסה שוב. " +
+            "(" + e.message + ")", "error");
+      return;
     }
     if (!info.update_available) {
       toast(`אתה על הגרסה האחרונה (${info.current}) 👑`);

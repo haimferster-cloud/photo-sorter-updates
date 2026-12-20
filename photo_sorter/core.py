@@ -161,7 +161,7 @@ def _scan_one(p: Path, st, source, existing_norm, stats,
 
 def scan_folder(root: Path, source="folder", include_videos=False,
                 progress=None, on_found=None, on_total=None,
-                existing=None, stats_out=None, complete=True):
+                existing=None, stats_out=None, complete=True, on_batch=None):
     """Incremental folder scan with index memory.
 
     The filesystem walk only reads names/sizes/mtimes. Files whose
@@ -205,12 +205,18 @@ def scan_folder(root: Path, source="folder", include_videos=False,
     existing_norm = {_norm_path(k): v for k, v in existing.items()}
     stats = new_scan_stats()
     photos = []
+    batch = []
     for done, (p, st) in enumerate(candidates, 1):
         photo = _scan_one(p, st, source, existing_norm, stats)
         if photo is not None:
             photos.append(photo)
+            batch.append(photo)
+            if on_batch and len(batch) >= 500:
+                on_batch(batch); batch = []
         if progress:
             progress(done, str(p))
+    if on_batch and batch:
+        on_batch(batch)
     missing = []
     if complete:
         seen = {_norm_path(p) for p in stats["seen_paths"]}
@@ -237,7 +243,7 @@ def scan_folder(root: Path, source="folder", include_videos=False,
 
 def scan_files(paths, source="folder", remote_map=None, cloud_map=None,
                progress=None, existing=None, stats_out=None,
-               complete=True):
+               complete=True, on_batch=None):
     """Incrementally index an explicit list (phone/cloud mirror).
 
     Unchanged local mirror files (same size+mtime as index) keep
@@ -250,6 +256,7 @@ def scan_files(paths, source="folder", remote_map=None, cloud_map=None,
     existing_norm = {_norm_path(k): v for k, v in existing.items()}
     stats = new_scan_stats()
     photos = []
+    batch = []
     usable = []
     for raw in paths:
         p = Path(raw)
@@ -269,8 +276,13 @@ def scan_files(paths, source="folder", remote_map=None, cloud_map=None,
             cloud_id=(cloud_map or {}).get(str(p), ""))
         if photo is not None:
             photos.append(photo)
+            batch.append(photo)
+            if on_batch and len(batch) >= 500:
+                on_batch(batch); batch = []
         if progress:
             progress(i, len(usable))
+    if on_batch and batch:
+        on_batch(batch)
     missing = []
     if complete:
         seen_paths = {_norm_path(p) for p in stats["seen_paths"]}

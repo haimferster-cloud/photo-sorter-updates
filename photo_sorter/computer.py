@@ -309,7 +309,7 @@ def iter_pc_files(roots, excluded_norm=(), include_norm=(),
 
 def scan_pc(existing=None, user_only=False, drives=None, include=None,
             exclude=None, include_videos=False, progress=None,
-            on_found=None, on_total=None):
+            on_found=None, on_total=None, on_batch=None):
     """Check the whole PC for changes against index memory.
 
     existing: {path: Photo} from Index.existing_map() (incl. missing).
@@ -345,6 +345,7 @@ def scan_pc(existing=None, user_only=False, drives=None, include=None,
     if on_total:
         on_total(len(candidates))
     photos = []
+    batch = []
     for done, (p, st) in enumerate(candidates, 1):
         stats["seen_paths"].append(str(p))
         old = existing_norm.get(_norm(p))
@@ -377,8 +378,14 @@ def scan_pc(existing=None, user_only=False, drives=None, include=None,
             photos.append(photo)
             stats["changed" if old is not None else "new"] += 1
             stats["changed_paths"].append(photo.path)
+        if on_batch:
+            batch.append(photos[-1]) if photos else None
+            if len(batch) >= 500:
+                on_batch(batch); batch = []
         if progress:
             progress(done, str(p))
+    if on_batch and batch:
+        on_batch(batch)
     # Missing: indexed PC/folder files under roots that exist, not
     # seen now, and not inside an excluded/app-own folder.
     seen = {_norm(p) for p in stats["seen_paths"]}

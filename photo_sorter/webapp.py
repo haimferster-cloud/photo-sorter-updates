@@ -541,7 +541,8 @@ class Gallery:
                     on_found=lambda n: job.set_progress(found=n, done=n),
                     on_total=lambda n: job.set_progress(
                         phase="בודק שינויים במחשב", done=0, total=n,
-                        found=n))
+                        found=n),
+                    on_batch=lambda b: index.upsert_many(b))
                 job.set_progress(changes=stats)
                 job.say("בדיקת שינויים: " + changes_summary(stats))
                 self._store(job, index, photos, self._tagger(job, options),
@@ -566,7 +567,8 @@ class Gallery:
                     on_found=lambda n: job.set_progress(found=n, done=n),
                     on_total=lambda n: job.set_progress(
                         phase="בודק שינויים בתיקייה", done=0, total=n,
-                        found=n))
+                        found=n),
+                    on_batch=lambda b: index.upsert_many(b))
                 job.set_progress(changes=stats)
                 job.say("בדיקת שינויים: " + changes_summary(stats))
                 self._store(job, index, photos, self._tagger(job, options),

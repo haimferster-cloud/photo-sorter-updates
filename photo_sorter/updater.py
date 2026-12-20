@@ -45,7 +45,8 @@ DEFAULT_UPDATE_URL = ("https://raw.githubusercontent.com/"
 # Only these paths inside an update ZIP may replace installed files.
 ALLOWED_PREFIXES = ("photo_sorter/",)
 ALLOWED_FILES = {"version.json", "README-HE.md", "CHANGELOG-HE.md",
-                 "requirements.txt", "icon.ico", "icon.png"}
+                 "requirements.txt", "icon.ico", "icon.png",
+                 "DEVELOPER-HE.md", "AGENTS.md"}
 ALLOWED_SUFFIXES = (".bat", ".ps1", ".vbs")
 
 
@@ -68,12 +69,24 @@ def _ver_tuple(v: str):
 
 
 def get_update_url() -> str:
+    """Saved URL wins only if it is a deliberate custom channel.
+
+    An empty value, or an old saved http(s) link from before the
+    fixed GitHub channel existed (e.g. an expiring file link that
+    still serves an old version.json), is ignored in favour of
+    DEFAULT_UPDATE_URL — otherwise the app reports "latest version"
+    forever. Local folder / file:// channels stay honoured.
+    """
     try:
         url = str(json.loads(CONFIG_PATH.read_text("utf-8"))
                   .get("url", "")).strip()
-        return url or DEFAULT_UPDATE_URL
     except Exception:
         return DEFAULT_UPDATE_URL
+    if not url or url == DEFAULT_UPDATE_URL:
+        return DEFAULT_UPDATE_URL
+    if url.startswith(("http://", "https://")):
+        return DEFAULT_UPDATE_URL
+    return url
 
 
 def set_update_url(url: str) -> str:
@@ -87,8 +100,14 @@ def _read_bytes(source: str) -> bytes:
     """Read from https://, file://, or a plain local path/folder."""
     source = source.strip()
     if source.startswith(("http://", "https://")):
+        # Cache-busting: raw.githubusercontent.com / CDNs cache
+        # version.json, which made the app miss new versions.
+        sep = "&" if "?" in source else "?"
+        busted = f"{source}{sep}t={time.time_ns()}"
         req = urllib.request.Request(
-            source, headers={"User-Agent": "photo-sorter-updater"})
+            busted, headers={"User-Agent": "photo-sorter-updater",
+                             "Cache-Control": "no-cache",
+                             "Pragma": "no-cache"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             return resp.read()
     path = Path(source[7:] if source.startswith("file://") else source)
@@ -103,7 +122,15 @@ def fetch_manifest(url: str = "") -> dict:
     if not url:
         raise ValueError("לא הוגדר קישור עדכונים. הדבק קישור קבוע "
                          "ל-version.json (פעם אחת) או עדכן מ-ZIP.")
-    manifest = json.loads(_read_bytes(url).decode("utf-8"))
+    # raw.githubusercontent.com CDN nodes can briefly disagree after
+    # a push; fetch a few cache-busted copies and keep the newest.
+    manifest = None
+    attempts = 3 if url.startswith(("http://", "https://")) else 1
+    for _ in range(attempts):
+        candidate = json.loads(_read_bytes(url).decode("utf-8"))
+        if manifest is None or _ver_tuple(candidate.get("version", "0")) \
+                > _ver_tuple(manifest.get("version", "0")):
+            manifest = candidate
     if not manifest.get("version"):
         raise ValueError("קובץ העדכונים לא תקין: חסר version")
     # Relative zip_url resolves against the manifest location.
@@ -123,7 +150,14 @@ def fetch_manifest(url: str = "") -> dict:
 
 
 def check_update(url: str = "") -> dict:
-    manifest = fetch_manifest(url)
+    try:
+        manifest = fetch_manifest(url)
+    except Exception as exc:
+        # Never report "latest version" when the check itself failed.
+        raise ValueError(
+            "בדיקת העדכונים נכשלה — לא הצלחתי להגיע לערוץ "
+            f"העדכונים ב-GitHub. בדוק חיבור לאינטרנט ונסה שוב. ({exc})"
+        ) from exc
     cur, new = current_version(), str(manifest["version"])
     return {"current": cur, "latest": new,
             "update_available": _ver_tuple(new) > _ver_tuple(cur),
