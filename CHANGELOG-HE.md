@@ -1,5 +1,14 @@
 # מה חדש — גלריית התמונות שלי
 
+## 2.1.1
+- **תיקון חיבור OneDrive רגיל:** ב-2.1.0 הממשק שלח
+  `mode=regular`, אבל פונקציית `Gallery.cloud_connect()` בשרת
+  לא קיבלה את הפרמטר וקרסה עם `unexpected keyword argument
+  'mode'` לפני פתיחת הדפדפן. עכשיו השרת מקבל ומעביר את
+  המצב למשימת החיבור: **regular** ל-OneDrive, Google Drive
+  ו-Dropbox בלי Client ID, ו-**advanced** רק עם Client ID
+  אישי ששמרת. נבדקו כל חיבורי הענן בממשק מול השרת.
+
 ## 2.1.0
 - **☁️ חיבור ענן רגיל בלחיצה — בלי Azure, בלי כרטיס, בלי
   מפתחים:** OneDrive/Microsoft, Google Drive ו-Dropbox

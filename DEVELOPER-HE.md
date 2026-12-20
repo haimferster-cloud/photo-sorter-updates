@@ -483,3 +483,11 @@ placeholder ב-`stat`. שום קובץ ענן לא נפתח לצורך סיוו�
   פורשת את הלקוח המשותף של Drive במהלך 2026. iCloud/
   Samsung/Google Photos בלי OAuth חיצוני לספרייה — לא
   להבטיח חיבור שלא קיים.
+
+## 2.1.1 — תיקון mode בחיבור ענן
+
+- `Gallery.cloud_connect(service, mode="regular")` תואם עכשיו
+  ל-`POST /api/cloud/connect {service, mode, confirm}` ול-UI.
+  regular מנורמל כברירת מחדל, advanced נשמר כמתקדם, והמצב
+  עובר ל-job options ומשם ל-`cloud.connect(service, mode=...)`.
+  regular לא דורש config/Client ID; advanced כן.

@@ -672,17 +672,22 @@ class Gallery:
             return {"error": str(e)}
         return {**result, **self.cloud_accounts()}
 
-    def cloud_connect(self, service):
+    def cloud_connect(self, service, mode="regular"):
         from . import cloud
         if service not in cloud.OAUTH_SERVICES:
             return {"error": "לשירות הזה אין חיבור OAuth חיצוני — "
                              "ראה את ההוראות בכרטיס שלו במסך החשבונות"}
-        cfg = cloud.load_config().get(service) or {}
-        if not cfg.get("client_id"):
-            return {"error": "קודם השלם את ההגדרה החד-פעמית בכרטיס "
-                             "השירות (Client ID), שמור, ואז לחץ חבר",
-                    "needs_setup": True, "service": service}
-        return self.start_job(f"cloud_auth_{service}", {})
+        # The web UI/API sends mode explicitly. Regular is the normal
+        # rclone browser connection and needs no Client ID; only the
+        # folded advanced route requires the user's own configuration.
+        mode = "advanced" if mode == "advanced" else "regular"
+        if mode == "advanced":
+            cfg = cloud.load_config().get(service) or {}
+            if not cfg.get("client_id"):
+                return {"error": "קודם השלם את ההגדרה החד-פעמית בכרטיס "
+                                 "השירות (Client ID), שמור, ואז לחץ חבר",
+                        "needs_setup": True, "service": service}
+        return self.start_job(f"cloud_auth_{service}", {"mode": mode})
 
     def cloud_disconnect(self, service):
         from . import cloud

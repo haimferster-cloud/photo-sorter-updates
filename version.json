@@ -1,5 +1,5 @@
 {
-  "version": "2.1.0",
+  "version": "2.1.1",
   "zip_url": "https://github.com/haimferster-cloud/photo-sorter-updates/archive/refs/heads/main.zip",
-  "changelog": "חיבור ענן רגיל בלחיצה, בלי מפתחים: OneDrive/Microsoft, Google Drive ו-Dropbox מתחברים בדפדפן דרך הלקוח המובנה של rclone — בלי Azure, בלי כרטיס, בלי App registration ובלי Client ID שלך. מסך האישור אומר בכנות rclone. rclone קיים במחשב משמש קודם ולא יורד כלום; אם אין, הוא יורד רשמית פעם אחת רק באישור החיבור. Client ID אישי נשאר אפשרות מתקדמת מקופלת בלבד. איתור בענן הוא מטא-דאטה בלבד ולא מוריד תמונות; הורדה רק בסריקה עמוקה מאושרת בנפרד. שים לב: Google הודיעה שהלקוח המשותף של rclone ל-Drive יפרוש במהלך 2026."
+  "changelog": "תיקון חיבור OneDrive רגיל: הממשק שלח mode=regular לשרת, אבל פונקציית החיבור בשרת לא קיבלה את הפרמטר וקרסה לפני פתיחת הדפדפן. עכשיו חיבור רגיל ל-OneDrive, Google Drive ו-Dropbox עובר לשרת כמו שצריך, בלי Client ID; חיבור מתקדם עדיין דורש Client ID אישי ששמרת."
 }
