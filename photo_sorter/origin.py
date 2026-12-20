@@ -284,7 +284,17 @@ def classify_folder(path, evidence=None, sample=True):
     "metadata_only" (placeholders: list, never open).
     """
     path = Path(path)
+    ev = evidence if evidence is not None else evidence_cached()
+    # Registered roots outrank naming hints, including custom root names
+    # and nested roots belonging to a different provider.
+    matches = [(len(_norm(root)), service, root)
+               for service, roots in (ev.get("roots") or {}).items()
+               if service in PROVIDER_LABELS
+               for root in roots if root and _under(path, root)]
+    registered = max(matches, default=None)
     provider = provider_for_path(path)
+    if registered:
+        provider = registered[1]
     app, app_elsewhere = app_for_path(path)
     placeholders = real = 0
     if sample and path.is_dir():
@@ -327,7 +337,6 @@ def classify_folder(path, evidence=None, sample=True):
         return result
 
     # Folder named like a sync folder: is the account connected?
-    ev = evidence if evidence is not None else evidence_cached()
     roots = (ev.get("roots") or {}).get(provider, [])
     processes = ev.get("processes") or set()
     config_dirs = (ev.get("config_dirs") or {}).get(provider, [])
@@ -411,10 +420,18 @@ def is_active_synced_path(path, evidence=None):
 
     A disconnected folder that merely shares the name (old OneDrive
     copy) returns False and is scanned like any local folder."""
+    # Check registered roots before any name hint or directory sampling.
+    # Callers also pass the root directory itself, not just file paths.
+    ev = evidence if evidence is not None else evidence_cached()
+    if any(root and _under(path, root)
+           for service, roots in (ev.get("roots") or {}).items()
+           if service in PROVIDER_LABELS for root in roots):
+        return True
     if not provider_for_path(path):
         return False
-    return classify_path(path, evidence=evidence)["kind"] == \
-        "synced_active"
+    if Path(path).is_dir():
+        return classify_folder(path, evidence=ev)["kind"] == "synced_active"
+    return classify_path(path, evidence=ev)["kind"] == "synced_active"
 
 
 # ------------------------------------------------------------ photo map
