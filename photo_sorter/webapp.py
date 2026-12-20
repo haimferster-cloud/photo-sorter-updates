@@ -368,8 +368,12 @@ class Gallery:
                        for p in page],
             "sources": [{"id": s, "label": source_label(s), "count": n}
                         for s, n in sources.most_common()],
-            "categories": [{"name": c, "count": cat_counts.get(c, 0)}
-                           for c in CATEGORIES],
+            "categories": (
+                [{"name": c, "count": cat_counts.get(c, 0)}
+                 for c in CATEGORIES]
+                + [{"name": c, "count": n} for c, n in
+                   cat_counts.most_common()
+                   if c not in CATEGORIES and n > 0][:40]),
             "people": people.list_people(),
             "queue": self._queue().counts(),
             "stats": {
@@ -946,6 +950,11 @@ class Gallery:
         first = queue.pending(limit=1)[0]
         options = {**first.get("options", {}), **(options or {})}
         tagger = self._tagger(job, options)
+        from .engines import EngineTagger
+        engine_tagger = EngineTagger(
+            self._enabled_engines(options),
+            allow_download=bool(options.get("allow_download")),
+            log=job.say)
         face_engine = face_clusters = None
         if options.get("faces", True):
             from .faces import FaceClusters, FaceEngine
@@ -1030,6 +1039,8 @@ class Gallery:
                         vec = tagger.embed(photo)
                         if vec:
                             index.set_embedding(photo.path, vec)
+                if photo_tier < 4 and not is_software_photo(photo):
+                    engine_tagger.tag(photo)
                 if face_engine and face_clusters and photo_tier < 4 \
                         and not is_software_photo(photo) and \
                         not face_clusters.is_done(
@@ -1090,6 +1101,118 @@ class Gallery:
                 f"{len(unnamed)} בלי שם — תן שם פעם אחת "
                 "ב'אשכולות פנים' והשאר יתויגו לבד.")
 
+    # ------------------------------------------------------------ engines 1.9.0
+    def engines_state(self):
+        from .engines import catalog_state
+        enabled = load_settings(self.db_path).get("engines_enabled", {})
+        return {"engines": catalog_state(enabled)}
+
+    def set_engine_enabled(self, engine_id, enabled):
+        from .engines import BY_ID, default_enabled
+        if engine_id not in BY_ID:
+            return {"error": f"מנוע לא מוכר: {engine_id}"}
+        cur = load_settings(self.db_path)
+        enabled_map = {**default_enabled(),
+                       **cur.get("engines_enabled", {})}
+        enabled_map[engine_id] = bool(enabled)
+        save_settings(self.db_path,
+                      {"engines_enabled": enabled_map})
+        return self.engines_state()
+
+    def _enabled_engines(self, options=None):
+        from .engines import default_enabled
+        enabled = {**default_enabled(),
+                   **load_settings(self.db_path).get(
+                       "engines_enabled", {})}
+        if options and options.get("engines") is not None:
+            wanted = set(options["engines"])
+            return [e for e in enabled if e in wanted]
+        return [e for e, on in enabled.items() if on]
+
+    def _engine_install_job(self, job, options):
+        from .engines import BY_ID, install_engine
+        ids = options.get("engines") or [options.get("engine", "")]
+        ids = [i for i in ids if i in BY_ID]
+        if not ids:
+            raise ValueError("לא נבחר מנוע להתקנה")
+        done = []
+        for i, eid in enumerate(ids, 1):
+            job.set_progress(
+                phase=f"מתקין מנוע מקומי: {BY_ID[eid]['name']}",
+                done=i - 1, total=len(ids), found=len(ids),
+                current=eid)
+            result = install_engine(
+                eid, log=job.say,
+                allow_download=bool(options.get("allow_download",
+                                                True)))
+            job.say(result["message"])
+            done.append(eid)
+            job.set_progress(done=i)
+        return ("הותקנו מקומית: " + ", ".join(done)
+                + ". עכשיו אפשר לתייג איתם בלחיצה.")
+
+    def _engines_job(self, job, options):
+        """Tag personal photos with enabled local engines.
+        Incremental per engine: unchanged photo+engine = skip."""
+        from .engines import EngineDone, EngineTagger
+        from .pipeline import TIER_COST, priority_tier
+        index = self._index()
+        enabled = self._enabled_engines(options)
+        tagger = EngineTagger(
+            enabled,
+            allow_download=bool(options.get("allow_download")),
+            log=job.say)
+        done_mem = EngineDone(self.db_path)
+        photos = [p for p in index.all()
+                  if not is_software_photo(p)]
+        photos.sort(key=lambda p: (
+            priority_tier(p.path, p.mtime, p.source,
+                          p.width, p.height), -p.mtime))
+        job.set_progress(
+            phase="תיוג במנועים מקומיים: " + ", ".join(enabled),
+            done=0, total=len(photos), found=len(photos),
+            done_cost=0,
+            total_cost=sum(TIER_COST.get(
+                priority_tier(p.path, p.mtime, p.source), 1.5)
+                for p in photos) or 1)
+        tagged = skipped = 0
+        batch = []
+        for i, photo in enumerate(photos, 1):
+            if job.cancelled:
+                break
+            todo = [e for e in enabled
+                    if e in ("animals", "objects", "body-pose",
+                             "ocr", "nsfw", "quality")
+                    and not done_mem.is_done(
+                        photo.path, e, photo.size, photo.mtime)]
+            if not todo:
+                skipped += 1
+            else:
+                sub = EngineTagger(todo,
+                                   allow_download=tagger.allow_download,
+                                   log=job.say)
+                sub._yolo, sub._pose = tagger._yolo, tagger._pose
+                sub._ocr, sub._nsfw = tagger._ocr, tagger._nsfw
+                sub._failed = tagger._failed
+                if sub.tag(photo):
+                    tagged += 1
+                tagger._yolo, tagger._pose = sub._yolo, sub._pose
+                tagger._ocr, tagger._nsfw = sub._ocr, sub._nsfw
+                for e in todo:
+                    if e not in tagger._failed:
+                        done_mem.mark(photo.path, e, photo.size,
+                                      photo.mtime)
+                batch.append(photo)
+                if len(batch) >= 100:
+                    index.upsert_many(batch); batch = []
+            job.set_progress(done=i, current=photo.path)
+        if batch:
+            index.upsert_many(batch)
+        return (f"תיוג מנועים מקומיים הסתיים: {tagged:,} תמונות "
+                f"קיבלו תגים חדשים · {skipped:,} דולגו מהזיכרון "
+                "(ללא שינוי). חפש למשל: כלב, חתול, גוף מלא, "
+                "טקסט בתמונה.")
+
     def face_clusters(self):
         from .faces import FaceClusters
         clusters = FaceClusters(self.db_path, self._people())
@@ -1122,6 +1245,8 @@ class Gallery:
             "discover": "שלב 1: איתור כל התמונות בכל המקורות",
             "deep": "שלב 3: סריקה עמוקה בצ'אנקים ברקע",
             "faces": "תיוג פנים ושמות (מקומי)",
+            "engines": "תיוג במנועים מקומיים",
+            "engine-install": "התקנת מנוע מקומי",
         }
         with self._jobs_lock:
             if any(j.status == "running" for j in self.jobs.values()):
@@ -1212,6 +1337,10 @@ class Gallery:
                 result = self._deep(job, options)
             elif kind == "faces":
                 result = self._faces_job(job, options)
+            elif kind == "engines":
+                result = self._engines_job(job, options)
+            elif kind == "engine-install":
+                result = self._engine_install_job(job, options)
             elif kind == "scan_pc":
                 from . import computer
                 existing = index.existing_map()
@@ -1507,6 +1636,8 @@ def make_handler(gallery: Gallery):
                     return self._send(200, load_settings(gallery.db_path))
                 if path == "/api/plan":
                     return self._send(200, gallery.plan_state())
+                if path == "/api/engines":
+                    return self._send(200, gallery.engines_state())
                 if path == "/api/face-clusters":
                     return self._send(200, gallery.face_clusters())
                 if path == "/api/sources":
@@ -1541,6 +1672,22 @@ def make_handler(gallery: Gallery):
                     return self._send(400 if result.get("error")
                                       and not result.get("job") else 200,
                                       result)
+                if parsed.path == "/api/engines/toggle":
+                    result = gallery.set_engine_enabled(
+                        body.get("engine", ""),
+                        bool(body.get("enabled")))
+                    return self._send(
+                        400 if result.get("error") else 200, result)
+                if parsed.path == "/api/engines/install":
+                    if not body.get("confirm"):
+                        return self._send(400, {
+                            "error": "חסר אישור התקנה והורדת מודל"})
+                    return self._send(200, gallery.start_job(
+                        "engine-install",
+                        {"engine": body.get("engine", ""),
+                         "engines": body.get("engines"),
+                         "allow_download": bool(
+                             body.get("allow_download", True))}))
                 if parsed.path == "/api/name-cluster":
                     name = (body.get("name") or "").strip()
                     if not name or not body.get("cluster_id"):
@@ -1676,7 +1823,9 @@ def load_settings(db_path):
         data=json.loads(_settings_path(db_path).read_text(encoding="utf-8"))
     except Exception:
         data={}
-    return {"allow_extension_control": bool(data.get("allow_extension_control"))}
+    return {"allow_extension_control":
+            bool(data.get("allow_extension_control")),
+            "engines_enabled": data.get("engines_enabled") or {}}
 
 def save_settings(db_path, settings):
     p=_settings_path(db_path); p.parent.mkdir(parents=True,exist_ok=True)

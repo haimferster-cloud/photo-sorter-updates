@@ -270,6 +270,17 @@ def main(argv=None):
     p.add_argument("--allow-download", action="store_true",
                    help="אישור הורדת מודל פנים בהרצה ראשונה")
 
+    p = sub.add_parser("engines",
+                       help="קטלוג מנועי תיוג מקומיים: רשימה/התקנה/תיוג")
+    p.add_argument("action", nargs="?", default="list",
+                   choices=["list", "install", "tag"])
+    p.add_argument("engine", nargs="?", default="",
+                   help="מזהה מנוע, או all להתקנת כל המופעלים")
+    p.add_argument("--yes", action="store_true",
+                   help="אישור התקנה והורדת מודל")
+    p.add_argument("--allow-download", action="store_true",
+                   help="אישור הורדת מודל בתיוג")
+
     sub.add_parser("restore", help="שחזר מהפח המקומי")
     sub.add_parser("version", help="הצג גרסה מותקנת")
     p = sub.add_parser("update-check", help="בדוק אם יש גרסה חדשה")
@@ -796,6 +807,41 @@ def main(argv=None):
               f"דולגו {stats['skipped_dirs']} תיקיות מערכת/מטמון")
         print(f"סה\"כ באינדקס (גלריה אחת): {index.count()} מכל המקורות")
         return 0
+
+    if args.cmd == "engines":
+        from .engines import catalog_state
+        from .webapp import Gallery, load_settings
+        gallery = Gallery(Path(args.db), Path(args.trash))
+        enabled = load_settings(Path(args.db)).get(
+            "engines_enabled", {})
+        if args.action == "list":
+            for e in catalog_state(enabled):
+                print(f"{e['icon']} {e['id']}: {e['name']} · "
+                      f"{'מותקן' if e['installed'] else 'לא מותקן'} · "
+                      f"{'מופעל' if e['enabled'] else 'כבוי'} · "
+                      f"{e['model_size']}")
+            return 0
+        if not args.yes and args.action == "install":
+            print("התקנה מורידה חבילות ומודל. לאישור הוסף --yes")
+            return 0
+        from .webapp import Job
+        if args.action == "install":
+            ids = [e["id"] for e in catalog_state(enabled)
+                   if e["enabled"] and not e["builtin"]
+                   and not e["external_app"]] \
+                if args.engine in ("", "all") else [args.engine]
+            job = Job("engine-install", "engine-install")
+            gallery.jobs[job.id] = job
+            gallery._run_job(job, {"engines": ids,
+                                   "allow_download": True})
+        else:
+            job = Job("engines", "engines")
+            gallery.jobs[job.id] = job
+            gallery._run_job(job, {
+                "allow_download": args.allow_download})
+        for line in job.log:
+            print(line)
+        return 0 if job.status == "done" else 1
 
     if args.cmd in ("discover", "approve", "deep", "faces"):
         import time as _time

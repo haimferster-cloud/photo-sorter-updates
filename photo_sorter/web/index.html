@@ -30,6 +30,7 @@
     <div class="side-section"><div class="side-heading">מקורות</div><div id="sources-list"></div></div>
     <div class="side-section"><div class="side-heading">אנשים</div><div id="people-list" class="chip-cloud"></div>
       <button id="faces-btn" class="ghost-btn" title="אשכולות פנים מקומיים: תן שם פעם אחת, השאר יתויגו לבד">👥 אשכולות פנים ושמות</button>
+      <button id="engines-btn" class="ghost-btn" title="פנים, גוף, חיות, אובייקטים, OCR, צניעות, איכות — הכול מקומי">🧠 מנועי תיוג מקומיים</button>
       <div id="queue-line" class="stats-line"></div></div>
     <div class="side-section grow"><div class="side-heading">קטגוריות</div><div id="categories-list" class="chip-cloud"></div></div>
     <div class="side-foot">
@@ -200,6 +201,22 @@
       כל התמונות בו יתויגו, ופנים דומות בעתיד יתויגו לבד.</p>
     <button id="faces-run" class="primary-btn">👥 תייג פנים עכשיו (מקומי)</button>
     <div id="faces-list"></div>
+  </div>
+</div>
+
+<div id="engines-dialog" class="modal" hidden>
+  <div class="modal-backdrop" data-close></div>
+  <div class="modal-card wide">
+    <button class="icon-btn modal-x" data-close>✕</button>
+    <h2>🧠 מנועי תיוג מקומיים</h2>
+    <p class="modal-sub">כל המנועים רצים על המחשב שלך בלבד — שום תמונה
+      לא יוצאת החוצה ואין בינה חיצונית. התקנה בלחיצה אחת, בלי פקודות.
+      מודל יורד רק באישורך, פעם אחת, ואז הכול אופליין.</p>
+    <div class="modal-actions">
+      <button id="engines-install-all" class="primary-btn">⬇️ התקן את כל המנועים המופעלים</button>
+      <button id="engines-run" class="soft-btn">🏷️ תייג עכשיו במנועים המופעלים</button>
+    </div>
+    <div id="engines-list">טוען מנועים…</div>
   </div>
 </div>
 

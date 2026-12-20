@@ -879,6 +879,8 @@ HE_SYNONYMS = {
     "הרים": "mountains", "עיר": "city", "לילה": "night", "שקיעה": "sunset",
     "רכב": "car", "אופנוע": "motorcycle", "ספר": "book",
     "צנוע": "modest clothing", "לא צנוע": "swimwear revealing",
+    "חיות": "חיות", "חיה": "חיות", "גוף": "גוף",
+    "טקסט": "טקסט בתמונה", "אובייקטים": "אדם",
     "תוכנה": SOFTWARE_TAG, "פרויקטים": SOFTWARE_TAG,
     "פרויקט": SOFTWARE_TAG, "software": SOFTWARE_TAG,
 }

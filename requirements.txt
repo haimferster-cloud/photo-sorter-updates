@@ -17,3 +17,8 @@ Pillow>=10.0
 # insightface>=0.7
 # onnxruntime>=1.17   (or onnxruntime-gpu for CUDA)
 # SFace/YuNet alternative uses opencv-python-headless above.
+# Local tagging engines catalog (1.9.0) - install one-click from
+# the gallery (🧠 מנועי תיוג מקומיים), or manually:
+# ultralytics>=8.3          # objects / animals / body-pose (YOLO11x)
+# rapidocr-onnxruntime>=1.3 # OCR
+# nudenet>=3.4              # local NSFW/modesty suggestion

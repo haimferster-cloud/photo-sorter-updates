@@ -375,3 +375,21 @@ placeholder ב-`stat`. שום קובץ ענן לא נפתח לצורך סיוו�
   החשבון/שיחה — המפה אומרת זאת במפורש.
 - ראיות ניתנות להזרקה (`evidence=`) לבדיקות יבשות של
   פעיל מול מנותק בכל מערכת הפעלה.
+
+
+## 1.9.0 — קטלוג מנועי תיוג מקומיים (`engines.py`)
+- `CATALOG` קבוע בקוד: פנים InsightFace/SFace, גוף/תנוחה
+  (YOLO11x-pose), חיות ואובייקטים (YOLO11x), CLIP, VLM
+  (Ollama, אפליקציה נפרדת), OCR (RapidOCR), NSFW (NudeNet,
+  הצעה בלבד), איכות (מובנה). חבילות pip קבועות מהקטלוג
+  בלבד — לעולם לא קלט משתמש. התקנה רק עם `confirm`
+  מפורש (UI/CLI `--yes`), מודלים ל-`~/.photo_sorter/models`.
+- הפעלה/כיבוי נשמרים ב-`settings.json` (`engines_enabled`).
+  API: `GET /api/engines`, `POST /api/engines/toggle`,
+  `POST /api/engines/install` (דורש confirm), משימות
+  `engines` ו-`engine-install`. CLI: `engines list|install|tag`.
+- תגי מנוע: `source="engine:<id>"`, טקסט OCR נכנס ל-caption.
+  זיכרון `engine_done` (path+engine+size+mtime): ללא שינוי
+  מדולג. קטגוריות דינמיות ב-state מציגות תגי מנוע עם ספירה.
+- מנוע חסר/מודל לא במטמון בלי אישור הורדה = דילוג עם לוג,
+  לא קריסה ולא הורדה שקטה.

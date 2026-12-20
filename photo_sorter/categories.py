@@ -81,6 +81,11 @@ CATEGORIES = {
     "חתונה": [
         "a wedding celebration bride and groom",
     ],
+    # Engine tags (1.9.0, local models): body/animals/objects/OCR/
+    # quality. No CLIP prompts - the engines produce these tags.
+    "חיות": [], "כלב": [], "חתול": [], "גוף מלא": [], "גוף": [],
+    "כמה אנשים": [], "אדם": [], "טקסט בתמונה": [], "חדה": [],
+    "חשוכה": [], "איכות גבוהה": [], "רכב": [], "טלפון": [],
     "מסיבה/מועדון": [
         "people partying in a nightclub with colored lights",
     ],

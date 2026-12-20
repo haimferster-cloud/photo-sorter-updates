@@ -413,6 +413,7 @@ document.addEventListener("keydown", (e) => {
     // Close only the topmost layer, and always settle the promise.
     if (!$("#confirm-dialog").hidden) closeConfirm(null);
     else if (!$("#approve-dialog").hidden) $("#approve-dialog").hidden = true;
+    else if (!$("#engines-dialog").hidden) $("#engines-dialog").hidden = true;
     else if (!$("#faces-dialog").hidden) $("#faces-dialog").hidden = true;
     else if (!$("#scan-dialog").hidden) $("#scan-dialog").hidden = true;
     else if (!$("#lightbox").hidden) closeLightbox();
@@ -815,6 +816,81 @@ $("#faces-run").onclick = async () => {
         allow_download: $("#opt-download").checked}})});
     if (r.error) return toast(r.error, "error");
     $("#faces-dialog").hidden = true;
+    renderJob(r.job); pollJob(r.job.id);
+  } catch (e) { toast(e.message, "error"); }
+};
+
+
+/* ------------------------------------------------- engines 1.9.0 */
+async function showEngines() {
+  $("#engines-dialog").hidden = false;
+  const list = $("#engines-list");
+  list.innerHTML = "טוען מנועים…";
+  try {
+    const {engines} = await api("/api/engines");
+    list.innerHTML = "";
+    for (const e of engines) {
+      const card = document.createElement("div");
+      card.className = "engine-card";
+      const status = e.builtin ? "✅ מובנה, רץ תמיד"
+        : e.external_app ? "אפליקציה נפרדת"
+        : e.installed && e.model_cached ? "✅ מותקן, מודל במטמון"
+        : e.installed ? "מותקן, מודל יורד בהרצה ראשונה באישור"
+        : "לא מותקן";
+      card.innerHTML =
+        `<div class="engine-head"><span class="engine-icon">${e.icon}</span>` +
+        `<b>${esc(e.name)}</b><span class="engine-status">${status}</span></div>` +
+        `<p class="modal-sub">${esc(e.desc)}</p>` +
+        `<p class="modal-sub">${esc(e.model_size)} · דיוק: ${esc(e.accuracy)}` +
+        (e.external_app ? `<br>${esc(e.external_app)}` : "") + `</p>` +
+        `<label class="check-line"><input type="checkbox" class="engine-on" ` +
+        `${e.enabled ? "checked" : ""}> מופעל בתיוג</label>` +
+        (e.builtin || e.external_app ? "" :
+          `<button class="soft-btn engine-install">${e.installed ? "🔄 התקן / עדכן" : "⬇️ התקן בלחיצה"}</button>`);
+      card.querySelector(".engine-on").onchange = async (ev) => {
+        try {
+          await api("/api/engines/toggle", {method: "POST",
+            body: JSON.stringify({engine: e.id,
+              enabled: ev.target.checked})});
+          toast(`${e.name}: ${ev.target.checked ? "מופעל" : "כבוי"}`);
+        } catch (err) { toast(err.message, "error"); }
+      };
+      const btn = card.querySelector(".engine-install");
+      if (btn) btn.onclick = () => installEngines([e]);
+      list.appendChild(card);
+    }
+  } catch (e) { list.textContent = e.message; }
+}
+async function installEngines(list) {
+  const names = list.map(e => `${e.name} (${e.model_size})`).join("\n");
+  if (!confirm("להתקין מקומית ולהוריד מודלים פעם אחת?\n\n" + names +
+      "\n\nהכול נשאר על המחשב שלך, שום תמונה לא יוצאת החוצה.")) return;
+  try {
+    const r = await api("/api/engines/install", {method: "POST",
+      body: JSON.stringify({engines: list.map(e => e.id),
+        confirm: true, allow_download: true})});
+    if (r.error) return toast(r.error, "error");
+    $("#engines-dialog").hidden = true;
+    renderJob(r.job); pollJob(r.job.id);
+  } catch (e) { toast(e.message, "error"); }
+}
+$("#engines-btn").onclick = showEngines;
+$("#engines-install-all").onclick = async () => {
+  try {
+    const {engines} = await api("/api/engines");
+    const todo = engines.filter(e => e.enabled && !e.builtin &&
+      !e.external_app && !(e.installed && e.model_cached));
+    if (!todo.length) return toast("כל המנועים המופעלים כבר מותקנים 👑");
+    installEngines(todo);
+  } catch (e) { toast(e.message, "error"); }
+};
+$("#engines-run").onclick = async () => {
+  try {
+    const r = await api("/api/jobs", {method: "POST",
+      body: JSON.stringify({kind: "engines", options: {
+        allow_download: $("#opt-download").checked}})});
+    if (r.error) return toast(r.error, "error");
+    $("#engines-dialog").hidden = true;
     renderJob(r.job); pollJob(r.job.id);
   } catch (e) { toast(e.message, "error"); }
 };
