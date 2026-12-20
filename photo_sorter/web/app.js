@@ -1114,6 +1114,27 @@ function fmtDuration(sec) {
 }
 function fmtNum(n) { return (n ?? 0).toLocaleString("he-IL"); }
 
+async function renderJobQueue(currentId) {
+  try {
+    const {jobs} = await api("/api/jobs/active");
+    const el = $("#job-queue");
+    const live = (jobs || []).filter(j =>
+      j.status === "running" || j.status === "queued");
+    if (live.length <= 1) { el.innerHTML = ""; return; }
+    el.innerHTML = live.map(j =>
+      `<button class="soft-btn job-chip" data-job="${j.id}">` +
+      `${j.status === "queued" ? "🕐 בתור" : "▶️ רץ"} · ` +
+      `${esc(j.title)}` +
+      (j.percent != null ? ` · ${j.percent.toFixed(0)}%` : "") +
+      `</button>`).join(" ");
+    el.querySelectorAll("[data-job]").forEach(b => {
+      b.onclick = async () => {
+        const {job} = await api(`/api/job?id=${b.dataset.job}`);
+        renderJob(job); pollJob(job.id);
+      };
+    });
+  } catch (e) { /* queue strip is best-effort */ }
+}
 function renderJob(job) {
   const panel = $("#job-panel");
   panel.hidden = false;
@@ -1175,7 +1196,9 @@ function renderJob(job) {
   const log = $("#job-log");
   log.textContent = (job.log || []).join("\n");
   log.scrollTop = log.scrollHeight;
-  $("#job-hide").hidden = job.status === "running";
+  $("#job-hide").hidden = job.status === "running" ||
+    job.status === "queued";
+  renderJobQueue(job.id);
 }
 
 let lastLiveLoad = 0;
@@ -1190,8 +1213,17 @@ function pollJob(id) {
         lastLiveLoad = Date.now();
         load();  // photos appear gradually during the scan
       }
-      if (job.status !== "running") {
+      if (job.status !== "running" && job.status !== "queued") {
         clearInterval(jobTimer);
+        // Another queued/running job? Follow it automatically.
+        try {
+          const {jobs} = await api("/api/jobs/active");
+          const nxt = (jobs || []).find(j =>
+            j.status === "running" || j.status === "queued");
+          if (nxt && nxt.id !== job.id) {
+            renderJob(nxt); pollJob(nxt.id); load(); return;
+          }
+        } catch (e) {}
         toast(job.result || job.progress,
               job.status === "done" ? "success" : "error");
         load();

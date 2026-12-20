@@ -703,3 +703,6 @@ placeholder ב-`stat`. שום קובץ ענן לא נפתח לצורך סיוו�
   (schtasks, כל 10 דקות, pythonw מוסתר) — רק באישור מפורש
   בממשק/CLI `--yes`. CLI: `background-worker [--shard N]`,
   `background status|install-task|remove-task|benchmark`.
+- תור משימות UI: `HEAVY_KINDS` אחד בכל פעם, השאר `queued`
+  ומתחילים ב-`_pump_queue`; אינטראקטיבי (`cloud_auth_*`,
+  התקנות) תמיד מיד במקביל. `/api/jobs/active` לרצועת המשימות.

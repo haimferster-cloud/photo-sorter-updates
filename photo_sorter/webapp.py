@@ -89,7 +89,7 @@ class Job:
         self.kind = kind
         self.options = options or {}
         self.title = title
-        self.status = "running"      # running | done | error
+        self.status = "running"      # queued|running|done|error
         self.progress = ""           # human line, e.g. "סורק 1,240"
         self.log = []
         self.result = ""
@@ -1063,6 +1063,67 @@ class Gallery:
         if jobs and time.time() - (jobs[-1].finished or 0) < 120:
             return jobs[-1].as_dict()
         return None
+
+    # Heavy = writes index / long scan; one at a time, rest queue.
+    # Interactive = user approves and waits in browser (cloud
+    # connect, installs): ALWAYS starts immediately in parallel,
+    # even mid-scan/tagging. Background engines are separate
+    # processes and never block anything (2.4.0).
+    HEAVY_KINDS = {"scan_pc", "scan_folder", "phone",
+                   "cloud_drive", "cloud_onedrive",
+                   "cloud_dropbox", "takeout", "discover",
+                   "deep", "faces", "cluster"}
+    INTERACTIVE_KINDS = {"engine-install", "adb-install"}
+
+    def active_jobs(self):
+        """All queued/running jobs (+ just finished), for the
+        multi-job strip: user sees queue, not one blocking job."""
+        with self._jobs_lock:
+            jobs = sorted(self.jobs.values(), key=lambda j: j.started)
+        out = []
+        for job in jobs:
+            if getattr(job, "background", False) and \
+                    job.status == "running":
+                self._sync_background_job(job)
+            if job.status in ("queued", "running") or \
+                    time.time() - (job.finished or 0) < 120:
+                out.append(job.as_dict())
+        if not any(j["status"] in ("queued", "running")
+                   for j in out):
+            try:
+                from . import background
+                state = background.job_state(self.db_path)
+                if state and state["status"] in ("pending",
+                                                  "running"):
+                    active = self.active_job()
+                    if active:
+                        out.append(active)
+            except Exception:
+                pass
+        return out
+
+    def _launch(self, job, options):
+        job.status = "running"
+        job.started = time.time()
+        job.last_activity = job.started
+        threading.Thread(target=self._run_job,
+                         args=(job, options or {}),
+                         daemon=True).start()
+
+    def _pump_queue(self):
+        """Start next queued heavy job when the slot frees."""
+        with self._jobs_lock:
+            heavy_running = any(
+                j.status == "running" and j.kind in self.HEAVY_KINDS
+                for j in self.jobs.values())
+            if heavy_running:
+                return
+            nxt = next((j for j in sorted(
+                self.jobs.values(), key=lambda x: x.started)
+                if j.status == "queued"), None)
+        if nxt is not None:
+            nxt.say("התור התפנה — מתחיל לבד ברקע.")
+            self._launch(nxt, nxt.options)
 
     def background_state(self):
         from . import background
@@ -2165,16 +2226,30 @@ class Gallery:
             job.say("נכנס לתור רקע קבוע: שלב מהיר קודם, כבד אחר כך. "
                     "אפשר לסגור את החלון — העבודה ממשיכה.")
             return {"job": job.as_dict()}
+        # No more "already running, wait" (2.4.0): interactive
+        # approvals (connect Google/Microsoft/Dropbox, installs)
+        # run immediately in parallel with any scan/tagging;
+        # heavy jobs queue and start by themselves. The user
+        # approves, then the program works in the background
+        # while the interface stays completely free.
+        job = Job(kind, titles.get(kind, kind), options or {})
+        interactive = kind in self.INTERACTIVE_KINDS or \
+            kind.startswith("cloud_auth_")
         with self._jobs_lock:
-            if any(j.status == "running" and
-                   not getattr(j, "background", False)
-                   for j in self.jobs.values()):
-                return {"error": "כבר רצה משימה — חכה שתסתיים"}
-            job = Job(kind, titles.get(kind, kind), options or {})
             self.jobs[job.id] = job
-        thread = threading.Thread(target=self._run_job,
-                                  args=(job, options or {}), daemon=True)
-        thread.start()
+            heavy_running = any(
+                j is not job and j.status == "running"
+                and j.kind in self.HEAVY_KINDS
+                for j in self.jobs.values())
+        if kind in self.HEAVY_KINDS and heavy_running:
+            job.status = "queued"
+            job.set_progress(
+                phase="ממתין בתור — יתחיל לבד כשהמשימה הנוכחית "
+                      "תסתיים. אפשר להמשיך להשתמש בתוכנה.")
+            job.say("נכנס לתור משימות ברקע. הממשק חופשי: אפשר "
+                    "לחבר חשבונות ולעבוד כרגיל.")
+            return {"job": job.as_dict(), "queued": True}
+        self._launch(job, options or {})
         return {"job": job.as_dict()}
 
     def _tagger(self, job, options):
@@ -2533,6 +2608,8 @@ class Gallery:
         except Exception as e:
             job.finish("error", str(e))
             traceback.print_exc()
+        finally:
+            self._pump_queue()
 
 
 # ------------------------------------------------------------------ HTTP
@@ -2623,6 +2700,9 @@ def make_handler(gallery: Gallery):
                     return self._send(200, data, mime)
                 if path == "/api/job/active":
                     return self._send(200, {"job": gallery.active_job()})
+                if path == "/api/jobs/active":
+                    return self._send(200,
+                                      {"jobs": gallery.active_jobs()})
                 if path == "/api/job":
                     job = gallery.jobs.get(params.get("id", [""])[0])
                     if not job:
