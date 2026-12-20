@@ -108,6 +108,9 @@ class Job:
         self.paused = False
         self.cancelled = False
         self.chunk = ""              # e.g. "צ'אנק 3 · אישיות חדשות"
+        self.chunk_done = 0          # live counter inside the chunk
+        self.chunk_total = 0
+        self.last_activity = self.started  # heartbeat for the banner
         self.done_cost = 0.0         # cost-weighted progress (ETA)
         self.total_cost = None
         from .pipeline import StableEta
@@ -116,11 +119,14 @@ class Job:
     def say(self, line):
         self.log.append(str(line))
         self.progress = str(line)
+        self.last_activity = time.time()
 
     def set_progress(self, done=None, total=None, found=None, phase=None,
                      source=None, current=None, changes=None, chunk=None,
-                     done_cost=None, total_cost=None):
+                     done_cost=None, total_cost=None,
+                     chunk_done=None, chunk_total=None):
         now = time.time()
+        self.last_activity = now
         if phase is not None and phase != self.phase:
             self.phase = phase
             self._phase_started = now
@@ -150,6 +156,10 @@ class Job:
                              "missing", "errors")}
         if chunk is not None:
             self.chunk = chunk
+        if chunk_done is not None:
+            self.chunk_done = chunk_done
+        if chunk_total is not None:
+            self.chunk_total = chunk_total
         if done_cost is not None:
             self.done_cost = done_cost
         if total_cost is not None:
@@ -174,10 +184,25 @@ class Job:
         elif self.total_cost:
             # Cost-weighted: personal/model photos count more than
             # software/unchanged, so percent+ETA track real work.
+            # done/done_cost advance live inside a chunk (2.3.1), so
+            # percent and the remaining cost shrink photo by photo,
+            # not in one jump when a 250-photo chunk finishes.
             percent = min(99.9, 100.0 * self.done_cost / self.total_cost)
             eta = self._eta.eta(self.total_cost - self.done_cost,
                                 total_cost=self.total_cost, now=now)
-            rate = self._eta.rate
+            cost_rate = self._eta.rate
+            if not cost_rate and self.done_cost > 0:
+                # No finished chunk yet: provisional rate from the
+                # live count, so ETA/rate are honest from the first
+                # photos instead of blank for a whole chunk.
+                phase_elapsed = now - self._phase_started
+                if phase_elapsed > 2.0:
+                    cost_rate = self.done_cost / phase_elapsed
+                    eta = (self.total_cost - self.done_cost) / cost_rate
+            if cost_rate:
+                # cost units -> photos/sec for the banner label
+                avg_cost = self.total_cost / self.total if self.total else 1
+                rate = cost_rate / avg_cost if avg_cost else cost_rate
         elif self.total:
             percent = min(99.9, 100.0 * self.done / self.total)
             worked = self.done - self._phase_done0
@@ -196,7 +221,11 @@ class Job:
                 "log": self.log[-40:], "result": self.result,
                 "phase": self.phase, "source": self.source,
                 "current": self.current,
-                "done": self.done, "total": self.total,
+                "done": int(round(self.done)), "total": self.total,
+                "chunk_done": self.chunk_done,
+                "chunk_total": self.chunk_total,
+                "updated_ago_sec": max(
+                    0, round(now - self.last_activity)),
                 "found": self.found, "changes": self.changes,
                 "chunk": self.chunk, "paused": self.paused,
                 "cancelled": self.cancelled,
@@ -204,7 +233,100 @@ class Job:
                             else None),
                 "elapsed_sec": round(elapsed),
                 "eta_sec": (round(eta) if eta is not None else None),
-                "rate_per_sec": (round(rate, 1) if rate else None)}
+                "rate_per_sec": (round(rate, 2) if rate else None)}
+
+
+class LiveChunkProgress:
+    """Live within-chunk progress (2.3.1).
+
+    A deep chunk is 250 photos and can take minutes (phone pull +
+    hash + tagging). Before 2.3.1 the banner only moved when the
+    whole chunk finished, so it looked frozen (0% -> 25%). This
+    reporter advances done/done_cost photo by photo across the
+    chunk's three stages (transfer -> scan/hash -> tag), each stage
+    weighted by its expected share, so percent/ETA/rate use the
+    live count. Writes to the job are throttled to ~2/sec (the UI
+    polls every 1.5s anyway); the first and last update of a stage
+    always go through. Fraction is monotonic: it never goes back.
+    """
+
+    STAGE_LABELS = {"transfer": "מעביר/בודק מקור",
+                    "scan": "בודק ומחשב hash",
+                    "tag": "מתייג"}
+
+    def __init__(self, job, *, done0, total, done_cost0, total_cost,
+                 chunk_cost, chunk_label, chunk_total, stage_weights,
+                 throttle_sec=0.5):
+        self.job = job
+        self.done0 = done0
+        self.total = total
+        self.done_cost0 = done_cost0
+        self.total_cost = total_cost
+        self.chunk_cost = chunk_cost
+        self.chunk_label = chunk_label
+        self.chunk_total = max(1, chunk_total)
+        total_w = sum(stage_weights.values()) or 1.0
+        self.weights = {k: v / total_w
+                        for k, v in stage_weights.items()}
+        self._order = [k for k in ("transfer", "scan", "tag")
+                       if k in self.weights]
+        self.throttle_sec = throttle_sec
+        self._last_flush = 0.0
+        self._fraction = 0.0
+        self._pending = None
+
+    def _fraction_for(self, stage, stage_done, stage_total):
+        frac = 0.0
+        for name in self._order:
+            if name == stage:
+                if stage_total:
+                    frac += self.weights[name] * min(
+                        1.0, stage_done / stage_total)
+                break
+            frac += self.weights[name]
+        return min(1.0, frac)
+
+    def advance(self, stage, stage_done, stage_total, current="",
+                source=None, force=False):
+        """One more photo finished `stage` (stage_done of stage_total)."""
+        self._fraction = max(
+            self._fraction,
+            self._fraction_for(stage, stage_done, stage_total))
+        self._pending = (stage, stage_done, stage_total, current,
+                         source)
+        now = time.time()
+        last = stage_total and stage_done >= stage_total
+        if force or last or stage_done == 1 \
+                or now - self._last_flush >= self.throttle_sec:
+            self.flush(now=now)
+
+    def heartbeat(self, stage, stage_done, stage_total, current="",
+                  source=None):
+        """Starting a photo: show its name + fresh activity time,
+        without counting it as done. Throttled like advance()."""
+        self._pending = (stage, stage_done, stage_total, current,
+                         source)
+        now = time.time()
+        if now - self._last_flush >= self.throttle_sec:
+            self.flush(now=now)
+
+    def flush(self, now=None):
+        if self._pending is None:
+            return
+        stage, stage_done, stage_total, current, source = self._pending
+        self._last_flush = now or time.time()
+        label = self.STAGE_LABELS.get(stage, stage)
+        self.job.set_progress(
+            phase="שלב 3: סריקה עמוקה בצ'אנקים ברקע",
+            chunk=(f"{self.chunk_label} · בתוך הצ'אנק: {label} "
+                   f"{stage_done:,}/{stage_total:,}"),
+            chunk_done=stage_done, chunk_total=stage_total,
+            source=source,
+            current=current or None,
+            done=self.done0 + self._fraction * self.chunk_total,
+            total=self.total,
+            done_cost=self.done_cost0 + self._fraction * self.chunk_cost,
+            total_cost=self.total_cost)
 
 
 def changes_summary(stats) -> str:
@@ -1588,27 +1710,81 @@ class Gallery:
             chunk_cost = sum(TIER_COST.get(b["tier"], 1.5)
                              for b in batch)
             started = time.time()
+            chunk_label = (f"צ'אנק {chunk_no} · "
+                           f"{TIER_LABELS.get(tier, tier)}"
+                           f" · {len(batch)} תמונות")
             job.set_progress(
                 phase="שלב 3: סריקה עמוקה בצ'אנקים ברקע",
-                chunk=f"צ'אנק {chunk_no} · {TIER_LABELS.get(tier, tier)}"
-                      f" · {len(batch)} תמונות",
+                chunk=chunk_label,
+                chunk_done=0, chunk_total=len(batch),
                 source=source_label(batch[0]["source"]),
                 done=done, total=total, done_cost=done_cost,
                 total_cost=total_cost)
+            # Live within-chunk progress (2.3.1): weight the stages
+            # by what this chunk actually has to do, so a phone pull
+            # (slow transfer) and a local chunk (slow tagging) both
+            # advance smoothly instead of jumping at chunk end.
+            def _needs_transfer(item):
+                try:
+                    path = Path(item["path"])
+                    return not (path.exists()
+                                and path.stat().st_size > 0
+                                and (not item["size"]
+                                     or path.stat().st_size
+                                     == item["size"]))
+                except OSError:
+                    return True
+            needs_transfer = sum(1 for b in batch
+                                 if _needs_transfer(b))
+            heavy_tag = bool(tagger or face_engine
+                             or engine_tagger.enabled)
+            live = LiveChunkProgress(
+                job, done0=done, total=total, done_cost0=done_cost,
+                total_cost=total_cost, chunk_cost=chunk_cost,
+                chunk_label=chunk_label, chunk_total=len(batch),
+                stage_weights={
+                    "transfer": 0.45 if needs_transfer else 0.02,
+                    "scan": 0.25,
+                    "tag": 0.30 if heavy_tag else 0.08})
             ready, failed = [], []
-            for item in batch:
+            for i, item in enumerate(batch, 1):
+                live.heartbeat("transfer", i - 1, len(batch),
+                               current=item.get("remote_path")
+                               or item["path"],
+                               source=source_label(item["source"]))
                 if self._ensure_local(item, job):
                     ready.append(item)
                 else:
                     failed.append(item["path"])
+                live.advance("transfer", i, len(batch),
+                             current=item.get("remote_path")
+                             or item["path"],
+                             source=source_label(item["source"]))
             # group by source for scan_files remote/cloud maps
             photos_all = []
             by_source = {}
             for item in ready:
                 by_source.setdefault(item["source"], []).append(item)
             existing = index.existing_map()
+            from .core import IMAGE_EXTS
+            scanned = [0]       # photos hashed/checked in this chunk
+            scan_total = max(1, len(ready))
             for source, group in by_source.items():
                 stats = {}
+                usable = [g for g in group
+                          if Path(g["path"]).suffix.lower()
+                          in IMAGE_EXTS]
+                base = scanned[0]
+
+                def _scan_progress(i, _n, _usable=usable, _base=base,
+                                   _source=source):
+                    scanned[0] = _base + i
+                    current = (_usable[min(i, len(_usable)) - 1]["path"]
+                               if _usable else "")
+                    live.advance("scan", scanned[0], scan_total,
+                                 current=current,
+                                 source=source_label(_source))
+
                 photos = scan_files(
                     [g["path"] for g in group], source=source,
                     remote_map={g["path"]: g["remote_path"]
@@ -1616,15 +1792,22 @@ class Gallery:
                     cloud_map={g["path"]: g["cloud_id"]
                                for g in group if g["cloud_id"]},
                     existing=existing, stats_out=stats,
+                    progress=_scan_progress,
                     complete=False)
+                scanned[0] = base + len(usable)
                 photos_all.extend(photos)
                 got = {p.path for p in photos}
                 failed.extend(g["path"] for g in group
                               if g["path"] not in got)
+            # Scan stage done (also when ready was empty): flush so
+            # the banner never sits on a stale stage counter.
+            live.advance("scan", scan_total, scan_total, force=True)
             tier_by_path = {b["path"]: b["tier"] for b in batch}
-            for photo in photos_all:
+            for i, photo in enumerate(photos_all, 1):
                 if job.cancelled:
                     break
+                live.heartbeat("tag", i - 1, len(photos_all),
+                               current=photo.path)
                 photo_tier = tier_by_path.get(photo.path, 3)
                 # Model tagging: personal first; software last and
                 # rule-tags only (no expensive model on SDK icons).
@@ -1647,6 +1830,11 @@ class Gallery:
                         photo, found, face_engine.backend)
                     faces_n += summary["faces"]
                     auto_named += len(summary["auto_named"])
+                live.advance("tag", i, len(photos_all),
+                             current=photo.path)
+            if photos_all:
+                live.advance("tag", len(photos_all), len(photos_all),
+                             current=photos_all[-1].path, force=True)
             index.upsert_many(photos_all)
             done_paths = [p.path for p in photos_all]
             if done_paths:
@@ -1660,6 +1848,8 @@ class Gallery:
                                    max(0.01, time.time() - started))
             job.set_progress(done=done, total=total,
                              done_cost=done_cost, total_cost=total_cost,
+                             chunk_done=len(batch),
+                             chunk_total=len(batch),
                              current=batch[-1]["path"])
             job.say(f"צ'אנק {chunk_no} הסתיים: {done:,}/{total:,} · "
                     f"{TIER_LABELS.get(tier, tier)}")

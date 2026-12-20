@@ -662,3 +662,24 @@ placeholder ב-`stat`. שום קובץ ענן לא נפתח לצורך סיוו�
   `phone_background_night_only`, `phone_background_last`
   ב-`settings.json`; `POST /api/settings` חלקי (לא דורס
   הגדרות אחרות); `POST /api/phones/mdns-connect` עם confirm.
+
+## 2.3.1 — התקדמות חיה בתוך צ'אנק
+
+- באג UX: `_deep` עדכן `done/done_cost/current` רק בסוף צ'אנק
+  (250 תמונות, דקות בהעברת טלפון), אז הבאנר נראה קפוא וקפץ
+  בין צ'אנקים. `LiveChunkProgress` (`webapp.py`) מקדם
+  `done/done_cost` תמונה-תמונה בשלושת שלבי הצ'אנק
+  (transfer -> scan/hash -> tag), במשקולות לפי מה שהצ'אנק
+  באמת צריך (יש העברה? תיוג כבד?), מונוטוני, עם throttle
+  ~0.5 שניות לכתיבות job (ה-UI עושה poll כל 1.5 שניות).
+  `heartbeat` לפני כל תמונה מציג את שמה בלי לספור אותה.
+- `Job` חושף `chunk_done/chunk_total/updated_ago_sec`
+  (`last_activity` מתעדכן בכל `set_progress`/`say`); הבאנר
+  מראה "בתוך הצ'אנק: <שלב> n/250", אחוז עם עשרונית,
+  "עודכן לפני X שניות", וקצב <1/שנייה כתמונות/דקה.
+- ETA/קצב מהמונה החי: `as_dict` משתמש ב-`done_cost` החי
+  (הנותר מתכווץ תוך צ'אנק), לפני צ'אנק גמור ראשון קצב
+  זמני מ-`done_cost/elapsed`, וקצב מומר מיחידות-עלות
+  לתמונות/שנייה. `observe_chunk` בסוף צ'אנק נשאר כמקודם.
+- `scan_files` מקבל `progress(i, n)` מה-`_deep` (היה קיים
+  ב-core, לא חובר). בלי שינוי סכמה/אינדקס/מחיקה.

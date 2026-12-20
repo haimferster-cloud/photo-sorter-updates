@@ -1125,7 +1125,7 @@ function renderJob(job) {
   $("#job-spin").textContent =
     job.status === "done" ? "✅" : job.status === "error" ? "⚠️" : "⏳";
   $("#job-percent").textContent =
-    job.percent != null ? `${Math.floor(job.percent)}%` : "";
+    job.percent != null ? `${job.percent.toFixed(1)}%` : "";
   $("#job-bar-fill").style.width =
     job.percent != null ? `${job.percent}%` : "";
   const counts = [];
@@ -1156,8 +1156,16 @@ function renderJob(job) {
   meta.push(`זמן שעבר: ${fmtDuration(job.elapsed_sec)}`);
   if (job.status === "running" && job.eta_sec != null)
     meta.push(`נותר משוער: ${fmtDuration(job.eta_sec)}`);
-  if (job.status === "running" && job.rate_per_sec)
-    meta.push(`${fmtNum(Math.round(job.rate_per_sec))} תמונות/שנייה`);
+  if (job.status === "running" && job.rate_per_sec) {
+    // Slow phone pull is <1 photo/sec: show per-minute, not "0/sec".
+    meta.push(job.rate_per_sec >= 1
+      ? `${fmtNum(Math.round(job.rate_per_sec))} תמונות/שנייה`
+      : `${fmtNum(Math.max(1, Math.round(job.rate_per_sec * 60)))} תמונות/דקה`);
+  }
+  if (job.status === "running" && job.updated_ago_sec != null)
+    meta.push(job.updated_ago_sec <= 1
+      ? "עודכן עכשיו"
+      : `עודכן לפני ${fmtNum(job.updated_ago_sec)} שניות`);
   $("#job-meta").textContent = meta.join(" · ");
   $("#job-current").textContent = job.current || "";
   $("#job-current").title = job.current || "";
