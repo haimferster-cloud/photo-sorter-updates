@@ -1,5 +1,31 @@
 # מה חדש — גלריית התמונות שלי
 
+## 2.1.2
+- **תיקון התקנת rclone (ה-403 בחיבור OneDrive):** ב-2.1.1,
+  כש-rclone לא נמצא במחשב, הורדת rclone הרשמית מ-
+  `downloads.rclone.org` חזרה עם **HTTP 403 Forbidden** —
+  ה-CDN של rclone חוסם את ה-User-Agent של Python
+  (`python-urllib`) — ולכן חלון האישור של Microsoft בכלל לא
+  נפתח. עכשיו:
+  - כל הורדות rclone (ולמעשה כל בקשות ה-HTTP של הגלריה)
+    שולחות **User-Agent של דפדפן רגיל**.
+  - אם האתר הרשמי עדיין חוסם, מנסים אוטומטית את **מראת
+    GitHub הרשמית** של rclone (ה-release האחרון של
+    `rclone/rclone`, עם בדיקת SHA256 כשזמינה), ואם גם זה
+    נכשל ב-Windows — **WinGet** (`Rclone.Rclone`, הדרך
+    ש-rclone.org עצמו מתעד ל-Windows). רק אם כל שלוש
+    הדרכים הרשמיות נכשלו מוצגת שגיאה בעברית עם כל
+    הניסיונות ומה לעשות.
+  - **חיפוש rclone קיים הורחב:** PATH מהרישום של Windows
+    (למקרה שהגלריה נפתחה עם PATH ישן), תיקיות WinGet
+    Packages ו-Links, Scoop, Chocolatey, `~/tools`, `~/bin`,
+    `C:\rclone`, משתנה `PHOTO_SORTER_RCLONE`, וחיפוש מוגבל-זמן
+    בתיקיות המשתמש (Downloads/Desktop/Documents) לפני כל
+    הורדה. rclone שכבר במחשב נמצא ומשמש כמות שהוא.
+- החיבור עצמו לא השתנה: OneDrive/Google Drive/Dropbox
+  רגיל בדפדפן דרך rclone, בלי Azure, בלי כרטיס ובלי
+  Client ID שלך.
+
 ## 2.1.1
 - **תיקון חיבור OneDrive רגיל:** ב-2.1.0 הממשק שלח
   `mode=regular`, אבל פונקציית `Gallery.cloud_connect()` בשרת

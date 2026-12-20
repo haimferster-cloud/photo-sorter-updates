@@ -166,20 +166,84 @@ OAUTH_SERVICES = ("google", "microsoft", "dropbox")
 
 
 # ------------------------------------------------- regular rclone route
+# downloads.rclone.org sits behind a CDN that answers the default
+# python-urllib User-Agent with HTTP 403 (seen on Haim's PC in
+# 2.1.1: rclone missing -> official download 403 -> no Microsoft
+# window ever opened). Every rclone download therefore sends a
+# normal browser User-Agent, and there are three independent
+# official routes before we give up: downloads.rclone.org, the
+# rclone GitHub release assets, and WinGet (Rclone.Rclone).
+_RCLONE_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/131.0.0.0 Safari/537.36 PhotoGallery/2.1.2")
+_RCLONE_DL_HEADERS = {"User-Agent": _RCLONE_UA,
+                      "Accept": "*/*",
+                      "Accept-Language": "en-US,en;q=0.9"}
+_RCLONE_DEEP_CACHE = {"checked_at": 0.0, "path": ""}
+
+
+def _registry_path_entries():
+    """PATH entries from the Windows registry (the running gallery
+    may have inherited a stale PATH from before rclone was
+    installed). Empty on non-Windows / any failure."""
+    entries = []
+    try:
+        import winreg
+    except ImportError:
+        return entries
+    for hive, sub in ((winreg.HKEY_CURRENT_USER, r"Environment"),
+                      (winreg.HKEY_LOCAL_MACHINE,
+                       r"SYSTEM\CurrentControlSet\Control\Session "
+                       r"Manager\Environment")):
+        try:
+            with winreg.OpenKey(hive, sub) as key:
+                value, _ = winreg.QueryValueEx(key, "Path")
+            entries += [e for e in str(value).split(";") if e.strip()]
+        except OSError:
+            continue
+    return entries
+
+
 def _rclone_candidates():
     exe = "rclone.exe" if os.name == "nt" else "rclone"
-    out = [RCLONE_DIR / exe]
+    home = Path.home()
+    out = []
+    override = os.environ.get("PHOTO_SORTER_RCLONE")
+    if override:
+        p = Path(override).expanduser()
+        out.append(p / exe if p.is_dir() else p)
+    out.append(RCLONE_DIR / exe)
     found = shutil.which(exe) or shutil.which("rclone")
     if found:
         out.append(Path(found))
-    home = Path.home()
+    for entry in _registry_path_entries():
+        out.append(Path(os.path.expandvars(entry.strip())) / exe)
+    local = Path(os.environ.get("LOCALAPPDATA")
+                 or home / "AppData" / "Local")
+    program_data = Path(os.environ.get("ProgramData")
+                        or "C:/ProgramData")
     out += [home / "rclone" / exe,
-            home / "AppData" / "Local" / "Microsoft" / "WinGet" /
-            "Links" / exe,
+            home / "tools" / "rclone" / exe,
+            home / "bin" / exe,
+            home / "scoop" / "apps" / "rclone" / "current" / exe,
+            home / "scoop" / "shims" / exe,
+            local / "Microsoft" / "WinGet" / "Links" / exe,
+            local / "Programs" / "rclone" / exe,
+            program_data / "chocolatey" / "bin" / exe,
+            program_data / "chocolatey" / "lib" / "rclone" /
+            "tools" / exe,
             Path("C:/Program Files/rclone") / exe,
             Path("C:/Program Files (x86)/rclone") / exe,
+            Path("C:/rclone") / exe,
             Path("/usr/local/bin/rclone"), Path("/usr/bin/rclone"),
             Path("/opt/homebrew/bin/rclone")]
+    # WinGet portable packages land in a versioned folder:
+    # ...\WinGet\Packages\Rclone.Rclone_...\rclone-v...\rclone.exe
+    packages = local / "Microsoft" / "WinGet" / "Packages"
+    try:
+        out += sorted(packages.glob("Rclone.Rclone*/**/" + exe))
+    except OSError:
+        pass
     seen, unique = set(), []
     for path in out:
         key = str(path).lower()
@@ -200,6 +264,57 @@ def find_rclone():
     return ""
 
 
+def _rclone_deep_search(deadline_sec=15):
+    """Bounded last look for an existing rclone.exe in user folders
+    (Downloads/Desktop/tools...). Names only, synced folders and
+    dot-dirs skipped, time-boxed; negative result cached 10 min so
+    connect retries do not re-walk the disk. Never downloads."""
+    now = time.time()
+    if _RCLONE_DEEP_CACHE["path"]:
+        if Path(_RCLONE_DEEP_CACHE["path"]).is_file():
+            return _RCLONE_DEEP_CACHE["path"]
+        _RCLONE_DEEP_CACHE["path"] = ""
+    if now - _RCLONE_DEEP_CACHE["checked_at"] < 600 and \
+            _RCLONE_DEEP_CACHE["checked_at"]:
+        return ""
+    exe = "rclone.exe" if os.name == "nt" else "rclone"
+    home = Path.home()
+    roots = [home / name for name in
+             ("Downloads", "Desktop", "tools", "bin", "Documents")]
+    roots = [r for r in roots if r.is_dir()] or [home]
+    skip = {"onedrive", "google drive", "dropbox", "icloud",
+            "appdata", "node_modules", ".git", "__pycache__"}
+    deadline = now + deadline_sec
+    for root in roots:
+        queue = [(root, 0)]
+        while queue and time.time() <= deadline:
+            folder, depth = queue.pop(0)
+            try:
+                with os.scandir(folder) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            for entry in entries:
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        if entry.name.lower() == exe:
+                            _RCLONE_DEEP_CACHE.update(
+                                checked_at=time.time(),
+                                path=entry.path)
+                            return entry.path
+                    elif depth < 4 and entry.is_dir(
+                            follow_symlinks=False):
+                        name = entry.name.lower()
+                        if name not in skip and \
+                                not name.startswith("."):
+                            queue.append((Path(entry.path),
+                                          depth + 1))
+                except OSError:
+                    continue
+    _RCLONE_DEEP_CACHE.update(checked_at=time.time(), path="")
+    return ""
+
+
 def rclone_status():
     path = find_rclone()
     return {"found": bool(path), "path": path,
@@ -208,50 +323,35 @@ def rclone_status():
                        else "קיים במחשב" if path else "")}
 
 
-def _download_rclone(log=print):
-    """Official rclone, only called from an approved connect job."""
-    system = platform.system().lower()
-    machine = platform.machine().lower()
-    os_name = {"windows": "windows", "linux": "linux",
-               "darwin": "osx"}.get(system)
-    arch = {"amd64": "amd64", "x86_64": "amd64", "arm64": "arm64",
-            "aarch64": "arm64"}.get(machine)
-    if not os_name or not arch:
-        raise RuntimeError(
-            "לא נמצא rclone במחשב, ואין הורדה רשמית מוכרת למערכת "
-            f"הזו ({system}/{machine}). התקן rclone מהאתר הרשמי "
-            "ולחץ חבר שוב — לא צריך Client ID.")
-    filename = f"rclone-current-{os_name}-{arch}.zip"
-    url = f"https://downloads.rclone.org/{filename}"
-    log("לא נמצא rclone במחשב — מוריד rclone רשמי (פעם אחת, "
-        "באישורך) כדי לחבר בלי Azure/מפתחים...")
-    status, raw = _http("GET", url, timeout=300)
-    # Verify against the official checksum list when available.
-    try:
-        _, sums = _http("GET", "https://downloads.rclone.org/"
-                               "SHA256SUMS", timeout=60)
-        expected = ""
-        for line in sums.decode("utf-8", "ignore").splitlines():
-            parts = line.split()
-            if len(parts) >= 2 and parts[-1].lstrip("*") == filename:
-                expected = parts[0].lower()
-                break
-        if expected and hashlib.sha256(raw).hexdigest() != expected:
-            raise RuntimeError("הורדת rclone לא עברה בדיקת SHA256; "
-                               "לא הותקן כלום. נסה שוב.")
-    except RuntimeError:
-        raise
-    except Exception:
-        pass  # checksum list unavailable; TLS + official host remain
+def _verify_rclone_zip(raw, filename, sums_raw):
+    """SHA256 against the official checksum list when we have it.
+    A mismatch is fatal; a missing list is not (TLS + official
+    host already checked by the caller)."""
+    if not sums_raw:
+        return
+    for line in sums_raw.decode("utf-8", "ignore").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[-1].lstrip("*") == filename:
+            if hashlib.sha256(raw).hexdigest() != parts[0].lower():
+                raise RuntimeError(
+                    "הורדת rclone לא עברה בדיקת SHA256; "
+                    "לא הותקן כלום. נסה שוב.")
+            return
+
+
+def _install_rclone_zip(raw, exe_name, log):
     import io
-    exe_name = "rclone.exe" if os_name == "windows" else "rclone"
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         members = [n for n in z.namelist()
-                   if Path(n).name == exe_name and not n.endswith("/")]
+                   if Path(n).name == exe_name
+                   and not n.endswith("/")]
         if not members:
             raise RuntimeError("חבילת rclone הרשמית לא הכילה את "
                                "הקובץ הצפוי; לא הותקן כלום.")
         data = z.read(members[0])
+    if len(data) < 1_000_000:
+        raise RuntimeError("קובץ rclone שהורד קטן מדי ולא תקין; "
+                           "לא הותקן כלום.")
     RCLONE_DIR.mkdir(parents=True, exist_ok=True)
     dest = RCLONE_DIR / exe_name
     dest.write_bytes(data)
@@ -263,8 +363,138 @@ def _download_rclone(log=print):
     return str(dest)
 
 
+def _download_rclone_official(os_name, arch, exe_name, log):
+    filename = f"rclone-current-{os_name}-{arch}.zip"
+    url = f"https://downloads.rclone.org/{filename}"
+    log("מוריד rclone רשמי מ-downloads.rclone.org...")
+    _, raw = _http("GET", url, headers=_RCLONE_DL_HEADERS,
+                   timeout=300)
+    sums = b""
+    try:
+        _, sums = _http("GET", "https://downloads.rclone.org/"
+                               "SHA256SUMS",
+                        headers=_RCLONE_DL_HEADERS, timeout=60)
+    except Exception:
+        pass
+    _verify_rclone_zip(raw, filename, sums)
+    return _install_rclone_zip(raw, exe_name, log)
+
+
+def _download_rclone_github(os_name, arch, exe_name, log):
+    """Official mirror: latest rclone/rclone GitHub release."""
+    log("מנסה את מראת GitHub הרשמית של rclone...")
+    _, raw = _http(
+        "GET",
+        "https://api.github.com/repos/rclone/rclone/releases/latest",
+        headers={**_RCLONE_DL_HEADERS,
+                 "Accept": "application/vnd.github+json"},
+        timeout=60)
+    release = json.loads(raw.decode("utf-8"))
+    suffix = f"-{os_name}-{arch}.zip"
+    asset = sums_asset = None
+    for item in release.get("assets") or []:
+        name = item.get("name") or ""
+        if name.startswith("rclone-v") and name.endswith(suffix):
+            asset = item
+        elif name == "SHA256SUMS":
+            sums_asset = item
+    if not asset:
+        raise RuntimeError("לא נמצאה חבילת rclone מתאימה ב-GitHub.")
+    _, raw = _http("GET", asset["browser_download_url"],
+                   headers=_RCLONE_DL_HEADERS, timeout=300)
+    sums = b""
+    if sums_asset:
+        try:
+            _, sums = _http("GET", sums_asset["browser_download_url"],
+                            headers=_RCLONE_DL_HEADERS, timeout=60)
+        except Exception:
+            pass
+    _verify_rclone_zip(raw, asset["name"], sums)
+    return _install_rclone_zip(raw, exe_name, log)
+
+
+def _install_rclone_winget(log):
+    """Windows fallback: WinGet's Rclone.Rclone package (the
+    install route rclone.org itself documents for Windows)."""
+    winget = shutil.which("winget") or shutil.which("winget.exe")
+    if not winget:
+        raise RuntimeError("WinGet לא נמצא במחשב.")
+    log("מתקין rclone דרך WinGet (Rclone.Rclone)...")
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess,
+                                          "CREATE_NO_WINDOW", 0)
+    proc = subprocess.run(
+        [winget, "install", "--id", "Rclone.Rclone", "--exact",
+         "--silent", "--accept-package-agreements",
+         "--accept-source-agreements", "--disable-interactivity"],
+        capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=900, **kwargs)
+    _RCLONE_DEEP_CACHE.update(checked_at=0.0, path="")
+    path = find_rclone() or _rclone_deep_search()
+    if path:
+        log(f"rclone הותקן דרך WinGet: {path}")
+        return path
+    tail = "\n".join((proc.stdout or proc.stderr or "")
+                     .splitlines()[-5:])
+    raise RuntimeError("התקנת WinGet לא הביאה rclone. " + tail)
+
+
+def _download_rclone(log=print):
+    """Official rclone, only called from an approved connect job.
+
+    Three independent official routes, in order, so one CDN 403
+    no longer kills the whole cloud connection."""
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+    os_name = {"windows": "windows", "linux": "linux",
+               "darwin": "osx"}.get(system)
+    arch = {"amd64": "amd64", "x86_64": "amd64", "arm64": "arm64",
+            "aarch64": "arm64", "x86": "386", "i386": "386",
+            "i686": "386"}.get(machine)
+    if not os_name or not arch:
+        raise RuntimeError(
+            "לא נמצא rclone במחשב, ואין הורדה רשמית מוכרת למערכת "
+            f"הזו ({system}/{machine}). התקן rclone מהאתר הרשמי "
+            "rclone.org/downloads ולחץ חבר שוב — לא צריך Client ID.")
+    exe_name = "rclone.exe" if os_name == "windows" else "rclone"
+    log("לא נמצא rclone במחשב — מתקין rclone רשמי (פעם אחת, "
+        "באישורך) כדי לחבר בלי Azure/מפתחים...")
+    routes = [("האתר הרשמי של rclone",
+               lambda: _download_rclone_official(
+                   os_name, arch, exe_name, log)),
+              ("GitHub הרשמי של rclone",
+               lambda: _download_rclone_github(
+                   os_name, arch, exe_name, log))]
+    if os_name == "windows":
+        routes.append(("WinGet", lambda: _install_rclone_winget(log)))
+    failures = []
+    for label, route in routes:
+        try:
+            return route()
+        except Exception as exc:  # try the next official route
+            failures.append(f"{label}: {exc}")
+            log(f"ההורדה מ{label} לא הצליחה ({exc}) — "
+                "מנסה דרך רשמית נוספת...")
+    raise RuntimeError(
+        "לא הצלחתי להתקין rclone באף דרך רשמית, אז חלון האישור "
+        "של Microsoft/Google/Dropbox עוד לא נפתח. ניסיתי: "
+        + " | ".join(failures)
+        + ". בדוק אינטרנט ולחץ חבר שוב; אם זה חוזר, התקן rclone "
+          "ידנית מ-rclone.org/downloads (או winget install "
+          "Rclone.Rclone) ולחץ חבר שוב — הגלריה תמצא אותו לבד, "
+          "בלי Client ID ובלי Azure.")
+
+
 def ensure_rclone(log=print):
-    return find_rclone() or _download_rclone(log=log)
+    path = find_rclone()
+    if path:
+        return path
+    path = _rclone_deep_search()
+    if path:
+        log(f"נמצא rclone קיים במחשב: {path} — לא מוריד כלום.")
+        return path
+    return _download_rclone(log=log)
 
 
 def _rclone_env():
@@ -563,6 +793,10 @@ def accounts_state(detected=None):
 
 def _http(method, url, token="", data=None, headers=None, timeout=120):
     req = urllib.request.Request(url, method=method)
+    # Some CDNs (downloads.rclone.org) 403 the default
+    # python-urllib User-Agent; always identify normally.
+    if not any(k.lower() == "user-agent" for k in (headers or {})):
+        req.add_header("User-Agent", _RCLONE_UA)
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     for k, v in (headers or {}).items():

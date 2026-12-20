@@ -491,3 +491,21 @@ placeholder ב-`stat`. שום קובץ ענן לא נפתח לצורך סיוו�
   regular מנורמל כברירת מחדל, advanced נשמר כמתקדם, והמצב
   עובר ל-job options ומשם ל-`cloud.connect(service, mode=...)`.
   regular לא דורש config/Client ID; advanced כן.
+
+## 2.1.2 — התקנת rclone עמידה ל-403
+
+- `downloads.rclone.org` (CDN) מחזיר **403 ל-User-Agent של
+  python-urllib**; אצל חיים ב-2.1.1 זה הרג את חיבור OneDrive
+  לפני פתיחת חלון Microsoft. `_http` שולח עכשיו UA של דפדפן
+  כברירת מחדל, והורדות rclone עם `_RCLONE_DL_HEADERS` מפורש.
+- `_download_rclone` מנסה שלוש דרכים רשמיות בסדר:
+  `downloads.rclone.org` (SHA256SUMS) → GitHub release אחרון
+  של `rclone/rclone` דרך API (asset `rclone-v*-<os>-<arch>.zip`,
+  SHA256SUMS כשקיים) → WinGet `Rclone.Rclone` ב-Windows
+  (`--silent --accept-*-agreements`). כשל בכל הדרכים = שגיאה
+  בעברית עם כל הניסיונות + התקנה ידנית מ-rclone.org/downloads.
+- חיפוש קיים הורחב: `PHOTO_SORTER_RCLONE`, PATH מהרישום,
+  WinGet Packages (glob רקורסיבי)/Links, Scoop, Chocolatey,
+  `~/tools`, `~/bin`, `C:\rclone`, וב-`ensure_rclone` גם
+  `_rclone_deep_search` מוגבל-זמן בתיקיות משתמש (מטמון שלילי
+  10 דקות; `find_rclone` נשאר מהיר ל-accounts_state).
