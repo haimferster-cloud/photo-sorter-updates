@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>גלריית התמונות שלי — חיים המלך 👑</title>
+<link rel="icon" type="image/png" href="/icon.png">
+<link rel="stylesheet" href="/style.css">
+<script>window.__TOKEN__ = "%%TOKEN%%";</script>
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="brand">
+      <div class="brand-mark">🖼️</div>
+      <div>
+        <div class="brand-title">הגלריה שלי</div>
+        <div class="brand-sub">כל התמונות. מקום אחד.</div>
+      </div>
+    </div>
+    <nav class="side-nav">
+      <button class="nav-item active" data-view="all"><span class="nav-icon">✨</span> כל התמונות <span class="nav-count" id="count-all"></span></button>
+      <button class="nav-item" data-view="duplicates"><span class="nav-icon">👯</span> כפילויות <span class="nav-count" id="count-dup"></span></button>
+      <button class="nav-item" data-view="recommend"><span class="nav-icon">🧹</span> מומלץ למחוק <span class="nav-count" id="count-rec"></span></button>
+    </nav>
+    <div class="side-section"><div class="side-heading">מקורות</div><div id="sources-list"></div></div>
+    <div class="side-section"><div class="side-heading">אנשים</div><div id="people-list" class="chip-cloud"></div></div>
+    <div class="side-section grow"><div class="side-heading">קטגוריות</div><div id="categories-list" class="chip-cloud"></div></div>
+    <div class="side-foot">
+      <div id="stats-line" class="stats-line"></div>
+      <button id="theme-btn" class="ghost-btn" title="כהה / בהיר">🌙 מצב כהה</button>
+      <div id="version-line" class="stats-line"></div>
+      <button id="update-btn" class="ghost-btn" title="בדוק אם יש גרסה חדשה">🔄 בדוק עדכונים</button>
+      <button id="shutdown-btn" class="ghost-btn" title="סגור את הגלריה והשרת המקומי">⏻ סגור את הגלריה</button>
+    </div>
+  </aside>
+
+  <main id="main">
+    <header id="topbar">
+      <button id="menu-btn" class="icon-btn" title="תפריט">☰</button>
+      <div class="search-wrap">
+        <span class="search-icon">🔍</span>
+        <input id="search" type="search" autocomplete="off" placeholder="חפש חופשי: בחורה בלונדינית, אני+בחורה, אישה+ים, טאטי, blonde woman beach…">
+        <button id="search-clear" class="search-clear" hidden>✕</button>
+      </div>
+      <select id="sort" title="מיון">
+        <option value="new">החדשות קודם</option>
+        <option value="old">הישנות קודם</option>
+        <option value="big">הגדולות קודם</option>
+        <option value="name">לפי שם</option>
+      </select>
+      <button id="scan-btn" class="primary-btn">＋ סריקה</button>
+    </header>
+
+
+    <section id="job-panel" hidden aria-live="polite">
+      <div class="job-head">
+        <span id="job-spin">⏳</span>
+        <span id="job-title"></span>
+        <span id="job-percent"></span>
+        <button id="job-hide" class="icon-btn" title="הסתר" hidden>✕</button>
+      </div>
+      <div class="job-bar"><div id="job-bar-fill"></div></div>
+      <div id="job-counts"></div>
+      <div id="job-meta"></div>
+      <div id="job-current" dir="ltr"></div>
+      <details id="job-details"><summary>פרטים / יומן</summary><pre id="job-log"></pre></details>
+    </section>
+
+    <div id="quick-chips"></div>
+
+    <section id="hero" hidden>
+      <div class="hero-emoji">👑</div>
+      <h1>הגלריה ריקה עדיין, חיים המלך</h1>
+      <p>סרוק את המחשב, חבר את הטלפון, או חבר ענן —<br>וכל התמונות שלך יופיעו כאן, בגלריה אחת יפה.</p>
+      <div class="hero-actions">
+        <button class="primary-btn big" data-scan="scan_pc">💻 סרוק את כל המחשב</button>
+        <button class="soft-btn big" data-scan="phone">📱 כל הטלפון</button>
+        <button class="soft-btn big" data-scan="cloud_drive">☁️ Google Drive</button>
+      </div>
+    </section>
+
+    <div id="result-line"></div>
+    <section id="grid"></section>
+    <div id="empty" hidden>
+      <div class="empty-emoji">🕵️</div>
+      <p>לא נמצאו תמונות למה שחיפשת.<br>נסה מילה אחרת, או נקה את הסינון.</p>
+      <button id="empty-clear" class="soft-btn">נקה סינון</button>
+    </div>
+    <div id="load-more-wrap" hidden><button id="load-more" class="soft-btn big">טען עוד תמונות</button></div>
+    <div id="grid-sentinel"></div>
+  </main>
+</div>
+
+<div id="selection-bar" hidden>
+  <span id="selection-count"></span>
+  <button id="sel-tag" class="bar-btn">🏷️ תייג אדם</button>
+  <button id="sel-delete" class="bar-btn danger">🗑️ מחק</button>
+  <button id="sel-delete-everywhere" class="bar-btn danger">🌍 מחק מכל המקורות</button>
+  <button id="sel-clear" class="bar-btn">בטל בחירה</button>
+</div>
+
+<div id="lightbox" hidden>
+  <div class="lb-backdrop"></div>
+  <figure class="lb-stage"><img id="lb-img" alt=""><figcaption id="lb-caption"></figcaption></figure>
+  <aside class="lb-info">
+    <button id="lb-close" class="icon-btn lb-x">✕</button>
+    <h2 id="lb-name"></h2>
+    <div id="lb-meta"></div>
+    <div id="lb-tags" class="chip-cloud"></div>
+    <p id="lb-caption-text"></p>
+    <div class="lb-actions">
+      <button id="lb-select" class="soft-btn">בחר תמונה</button>
+      <button id="lb-tag" class="soft-btn">🏷️ תייג אדם</button>
+      <button id="lb-reveal" class="soft-btn">📂 הצג בתיקייה</button>
+      <button id="lb-delete" class="soft-btn danger-text">🗑️ מחק</button>
+    </div>
+    <p class="lb-path" id="lb-path"></p>
+  </aside>
+  <button id="lb-prev" class="lb-arrow" title="הקודמת">›</button>
+  <button id="lb-next" class="lb-arrow" title="הבאה">‹</button>
+</div>
+
+<div id="scan-dialog" class="modal" hidden>
+  <div class="modal-backdrop" data-close></div>
+  <div class="modal-card">
+    <button class="icon-btn modal-x" data-close>✕</button>
+    <h2>מה לסרוק?</h2>
+    <p class="modal-sub">הכול מקומי על המחשב שלך. שום תמונה לא יוצאת החוצה.</p>
+    <div class="scan-grid">
+      <button class="scan-card" data-scan="scan_pc"><span class="scan-emoji">💻</span><b>כל המחשב</b><small>כל הכוננים ותיקיות המשתמש</small></button>
+      <button class="scan-card" data-scan="phone"><span class="scan-emoji">📱</span><b>כל הטלפון</b><small>ADB — כל תיקייה, כל אפליקציה</small></button>
+      <button class="scan-card" data-scan="scan_folder"><span class="scan-emoji">📁</span><b>תיקייה</b><small>נתיב שתבחר למטה</small></button>
+      <button class="scan-card" data-scan="cloud_drive"><span class="scan-emoji">☁️</span><b>Google Drive</b><small>דורש חיבור פעם אחת</small></button>
+      <button class="scan-card" data-scan="cloud_onedrive"><span class="scan-emoji">☁️</span><b>OneDrive</b><small>דורש חיבור פעם אחת</small></button>
+      <button class="scan-card" data-scan="takeout"><span class="scan-emoji">🌈</span><b>Google Photos</b><small>ייבוא Takeout (ZIP/תיקייה)</small></button>
+    </div>
+    <label class="field"><span>נתיב לתיקייה / Takeout (אם בחרת באלה)</span>
+      <input id="scan-path" type="text" dir="ltr" placeholder="C:\Users\Haim\Pictures"></label>
+    <div class="scan-options">
+      <label><input type="checkbox" id="opt-clip"> 🧠 תיוג חכם עם מודל מקומי (CLIP)</label>
+      <label><input type="checkbox" id="opt-download"> אישור הורדת מודל בהרצה ראשונה</label>
+      <label><input type="checkbox" id="opt-user-only"> במחשב: רק תיקיות משתמש</label>
+      <label><input type="checkbox" id="opt-videos"> כולל וידאו</label>
+    </div>
+    <div class="modal-links">
+      <button class="link-btn" data-scan="cloud_auth_google">חבר Google</button>
+      <button class="link-btn" data-scan="cloud_auth_microsoft">חבר Microsoft</button>
+      <button class="link-btn" id="sources-btn">איפה עוד יש עותקים?</button>
+      <button class="link-btn" id="restore-btn">שחזר מהפח המקומי</button>
+    </div>
+    <p class="modal-sub">ההתקדמות תופיע למעלה בגלריה — אפשר לסגור חלון זה.</p>
+  </div>
+</div>
+
+<div id="confirm-dialog" class="modal" hidden>
+  <div class="modal-backdrop" data-close></div>
+  <div class="modal-card small">
+    <button type="button" class="icon-btn modal-x" data-close aria-label="סגור">✕</button>
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-text" class="modal-sub"></p>
+    <label class="field" id="confirm-field" hidden><span id="confirm-label"></span>
+      <input id="confirm-input" type="text" list="people-names"><datalist id="people-names"></datalist></label>
+    <label class="check-line" id="confirm-permanent-wrap" hidden>
+      <input type="checkbox" id="confirm-permanent"> מחיקה לצמיתות (בלי פח מקומי, אי אפשר לשחזר)</label>
+    <div class="modal-actions">
+      <button id="confirm-cancel" class="soft-btn">ביטול</button>
+      <button id="confirm-ok" class="primary-btn">אישור</button>
+    </div>
+  </div>
+</div>
+
+<div id="toasts"></div>
+<script src="/app.js"></script>
+</body>
+</html>

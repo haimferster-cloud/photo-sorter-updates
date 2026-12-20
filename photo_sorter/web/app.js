@@ -1,0 +1,698 @@
+"use strict";
+/* Gallery front-end: sidebar filters, free search, cards, lightbox,
+   selection, scan jobs with live progress, approved deletion. */
+const TOKEN = window.__TOKEN__;
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => [...document.querySelectorAll(s)];
+
+const state = {
+  view: "all", source: "", category: "", person: "", q: "",
+  sort: "new", offset: 0, total: 0, hasMore: false,
+  photos: [], selected: new Set(), lbIndex: -1, loading: false,
+};
+
+const QUICK = ["אני+בחורה", "אישה+ים", "בחורה בלונדינית", "צנוע",
+               "לא צנוע", "אפייה", "פסטיבל", "חברים", "מסמכים"];
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g,
+    (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;",
+             '"': "&quot;", "'": "&#39;"}[c]));
+}
+function fmtBytes(n) {
+  if (!n) return "0";
+  const u = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(n >= 100 ? 0 : 1)} ${u[i]}`;
+}
+function fmtDate(ts) {
+  if (!ts) return "";
+  return new Date(ts * 1000).toLocaleDateString("he-IL",
+    {day: "numeric", month: "short", year: "numeric"});
+}
+function toast(msg, kind = "success") {
+  const el = document.createElement("div");
+  el.className = `toast ${kind}`;
+  el.textContent = msg;
+  $("#toasts").appendChild(el);
+  setTimeout(() => { el.classList.add("out");
+                     setTimeout(() => el.remove(), 320); }, 5200);
+}
+async function api(path, options = {}) {
+  const res = await fetch(path, {
+    ...options,
+    headers: {"Content-Type": "application/json",
+              "X-Photo-Token": TOKEN, ...(options.headers || {})},
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `שגיאה ${res.status}`);
+  return data;
+}
+
+/* ---------------------------------------------------------- loading */
+async function load(reset = true) {
+  if (state.loading) return;
+  state.loading = true;
+  if (reset) { state.offset = 0; state.photos = []; }
+  const params = new URLSearchParams({
+    q: state.q, source: state.source, category: state.category,
+    person: state.person, view: state.view, sort: state.sort,
+    offset: state.offset, limit: 240,
+  });
+  try {
+    const data = await api(`/api/state?${params}`);
+    state.total = data.total;
+    state.hasMore = data.has_more;
+    state.photos = reset ? data.photos
+                         : state.photos.concat(data.photos);
+    state.offset += data.photos.length;
+    renderSidebar(data);
+    renderGrid(reset);
+    renderResultLine(data);
+    $("#hero").hidden = data.total_index !== 0;
+    $("#empty").hidden = !(data.total_index > 0 && data.total === 0);
+    $("#load-more-wrap").hidden = !data.has_more;
+  } catch (e) {
+    toast(e.message, "error");
+  } finally {
+    state.loading = false;
+  }
+}
+
+function renderSidebar(data) {
+  $("#count-all").textContent = data.stats.photos.toLocaleString("he-IL");
+  $("#count-dup").textContent = data.stats.dup_groups.toLocaleString("he-IL");
+  $("#count-rec").textContent = data.stats.recommend.toLocaleString("he-IL");
+  $("#stats-line").innerHTML =
+    `${data.stats.photos.toLocaleString("he-IL")} תמונות · ` +
+    `${fmtBytes(data.stats.bytes)}<br>${data.stats.sources} מקורות · ` +
+    `${data.stats.dup_copies.toLocaleString("he-IL")} עותקים כפולים`;
+
+  const sources = $("#sources-list");
+  sources.innerHTML = "";
+  const allBtn = document.createElement("button");
+  allBtn.className = "source-item" + (state.source === "" ? " active" : "");
+  allBtn.innerHTML = `🌍 כל המקורות <span class="nav-count">${data.stats.photos}</span>`;
+  allBtn.onclick = () => { state.source = ""; load(); };
+  sources.appendChild(allBtn);
+  for (const s of data.sources) {
+    const b = document.createElement("button");
+    b.className = "source-item" + (state.source === s.id ? " active" : "");
+    b.innerHTML = `${esc(s.label)} <span class="nav-count">${s.count}</span>`;
+    b.onclick = () => {
+      state.source = state.source === s.id ? "" : s.id;
+      load();
+    };
+    sources.appendChild(b);
+  }
+
+  const people = $("#people-list");
+  people.innerHTML = data.people.length ? "" :
+    `<div class="chip-empty">עוד לא תייגת אנשים.<br>בחר תמונות ולחץ "תייג אדם".</div>`;
+  $("#people-names").innerHTML =
+    data.people.map((p) => `<option value="${esc(p.name)}">`).join("");
+  for (const p of data.people) {
+    const b = document.createElement("button");
+    b.className = "chip" + (state.person === p.name ? " active" : "");
+    b.innerHTML = `👤 ${esc(p.name)}<span class="chip-count">${p.photos}</span>`;
+    b.onclick = () => {
+      state.person = state.person === p.name ? "" : p.name;
+      load();
+    };
+    people.appendChild(b);
+  }
+
+  const cats = $("#categories-list");
+  cats.innerHTML = "";
+  for (const c of data.categories) {
+    const b = document.createElement("button");
+    b.className = "chip" + (state.category === c.name ? " active" : "");
+    b.innerHTML = `${esc(c.name)}<span class="chip-count">${c.count}</span>`;
+    b.onclick = () => {
+      state.category = state.category === c.name ? "" : c.name;
+      load();
+    };
+    cats.appendChild(b);
+  }
+}
+
+function renderResultLine(data) {
+  const bits = [];
+  if (state.view === "duplicates")
+    bits.push(`👯 <b>${data.stats.dup_groups}</b> קבוצות כפילויות`);
+  else if (state.view === "recommend")
+    bits.push(`🧹 <b>${data.stats.recommend}</b> המלצות מחיקה — שום דבר לא נמחק בלי אישור שלך`);
+  else bits.push(`מציג <b>${state.total.toLocaleString("he-IL")}</b> תמונות`);
+  if (state.q) bits.push(`חיפוש: "<b>${esc(state.q)}</b>"`);
+  if (state.category) bits.push(`קטגוריה: <b>${esc(state.category)}</b>`);
+  if (state.person) bits.push(`אדם: <b>${esc(state.person)}</b>`);
+  if (state.source) bits.push(`מקור: <b>${esc(state.source)}</b>`);
+  $("#result-line").innerHTML = bits.join(" · ");
+}
+
+function cardEl(photo, index) {
+  const card = document.createElement("article");
+  card.className = "card" + (state.selected.has(photo.path) ? " selected" : "");
+  card.style.animationDelay = `${Math.min(index % 24, 18) * 28}ms`;
+  const tags = [
+    ...photo.people.map((n) => `<span class="mini-tag person">👤 ${esc(n)}</span>`),
+    ...photo.tags.slice(0, 3).map((t) =>
+      `<span class="mini-tag">${esc(t.tag)}</span>`),
+  ].join("");
+  const reason = photo.reason
+    ? `<div class="card-reason${photo.reason.includes("לשמירה") ? " keep" : ""}">${esc(photo.reason)}</div>`
+    : "";
+  card.innerHTML = `
+    <div class="thumb-wrap">
+      <img class="thumb" loading="lazy" src="${photo.thumb}" alt="${esc(photo.name)}">
+      <span class="check">✓</span>
+      <span class="source-badge">${esc(photo.source_label)}</span>
+      ${photo.dup_group ? `<span class="dup-badge">קבוצה ${photo.dup_group}</span>` : ""}
+    </div>
+    <div class="card-body">
+      <div class="card-name" title="${esc(photo.path)}">${esc(photo.name)}</div>
+      <div class="card-meta">${fmtDate(photo.mtime)} · ${fmtBytes(photo.size)}${
+        photo.width ? ` · ${photo.width}×${photo.height}` : ""}</div>
+      ${tags ? `<div class="card-tags">${tags}</div>` : ""}
+      ${reason}
+    </div>`;
+  card.querySelector(".check").addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleSelect(photo.path, card);
+  });
+  card.addEventListener("click", () => openLightbox(index));
+  card.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    toggleSelect(photo.path, card);
+  });
+  return card;
+}
+
+function renderGrid(reset) {
+  const grid = $("#grid");
+  if (reset) grid.innerHTML = "";
+  const start = reset ? 0 : grid.children.length;
+  const frag = document.createDocumentFragment();
+  state.photos.slice(start).forEach((photo, i) =>
+    frag.appendChild(cardEl(photo, start + i)));
+  grid.appendChild(frag);
+  updateSelectionBar();
+}
+
+/* ---------------------------------------------------------- selection */
+function toggleSelect(path, card) {
+  if (state.selected.has(path)) state.selected.delete(path);
+  else state.selected.add(path);
+  if (card) card.classList.toggle("selected", state.selected.has(path));
+  updateSelectionBar();
+}
+function updateSelectionBar() {
+  const n = state.selected.size;
+  $("#selection-bar").hidden = n === 0;
+  $("#selection-count").textContent = `נבחרו ${n} תמונות`;
+}
+$("#sel-clear").onclick = () => {
+  state.selected.clear();
+  $$(".card.selected").forEach((c) => c.classList.remove("selected"));
+  updateSelectionBar();
+};
+
+/* ---------------------------------------------------------- confirm modal */
+let confirmResolve = null;
+function askConfirm({title, text, input = null, permanent = false,
+                     okText = "אישור", danger = false}) {
+  if (confirmResolve) closeConfirm(null);   // never stack dialogs
+  $("#confirm-title").textContent = title;
+  $("#confirm-text").textContent = text;
+  $("#confirm-field").hidden = !input;
+  $("#confirm-input").value = input ? (input.value || "") : "";
+  if (input) $("#confirm-label").textContent = input.label;
+  $("#confirm-permanent-wrap").hidden = !permanent;
+  $("#confirm-permanent").checked = false;
+  const ok = $("#confirm-ok");
+  ok.textContent = okText;
+  ok.className = "primary-btn" + (danger ? " danger" : "");
+  $("#confirm-dialog").hidden = false;
+  if (input) setTimeout(() => $("#confirm-input").focus(), 60);
+  return new Promise((resolve) => { confirmResolve = resolve; });
+}
+function closeConfirm(value) {
+  $("#confirm-dialog").hidden = true;
+  if (confirmResolve) confirmResolve(value);
+  confirmResolve = null;
+}
+$("#confirm-cancel").onclick = () => closeConfirm(null);
+$("#confirm-ok").onclick = () => {
+  if ($("#confirm-dialog").hidden) return;
+  closeConfirm({
+    input: $("#confirm-input").value.trim(),
+    permanent: $("#confirm-permanent").checked,
+  });
+};
+$("#confirm-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") $("#confirm-ok").click();
+});
+
+async function tagSelected(paths) {
+  if (!paths.length) return toast("בחר תמונות קודם (לחיצה על ✓)", "error");
+  const answer = await askConfirm({
+    title: "🏷️ מי בתמונות?",
+    text: `תיוג שם ל-${paths.length} תמונות. אחר כך אפשר לחפש לפי השם, למשל "תמונות שלי עם טאטי".`,
+    input: {label: "שם האדם"}, okText: "תייג",
+  });
+  if (!answer || !answer.input) return;
+  try {
+    const r = await api("/api/tag-person", {
+      method: "POST",
+      body: JSON.stringify({paths, name: answer.input}),
+    });
+    toast(`תויגו ${r.tagged} תמונות בשם ${r.name} 🏷️`);
+    load();
+  } catch (e) { toast(e.message, "error"); }
+}
+
+async function deleteSelected(paths, everywhere) {
+  if (!paths.length) return toast("בחר תמונות קודם (לחיצה על ✓)", "error");
+  const answer = await askConfirm({
+    title: everywhere ? "🌍 למחוק מכל המקורות?" : "🗑️ למחוק תמונות?",
+    text: everywhere
+      ? `יימחקו כל העותקים של ${paths.length} התמונות: מחשב, טלפון, Google Drive ו-OneDrive. עותקים מקומיים עוברים לפח מקומי וניתנים לשחזור.`
+      : `${paths.length} תמונות יועברו לפח המקומי. אפשר לשחזר בכל רגע מהכפתור "שחזר מהפח".`,
+    permanent: true, okText: "כן, מחק", danger: true,
+  });
+  if (!answer) return;
+  try {
+    const r = await api("/api/delete", {
+      method: "POST",
+      body: JSON.stringify({paths, everywhere, confirm: true,
+                            permanent: answer.permanent}),
+    });
+    state.selected.clear();
+    closeLightbox();
+    toast(`נמחקו ${r.deleted} קבצים (${r.copies} עותקים) 🗑️`);
+    load();
+  } catch (e) { toast(e.message, "error"); }
+}
+$("#sel-tag").onclick = () => tagSelected([...state.selected]);
+$("#sel-delete").onclick = () => deleteSelected([...state.selected], false);
+$("#sel-delete-everywhere").onclick =
+  () => deleteSelected([...state.selected], true);
+
+/* ---------------------------------------------------------- lightbox */
+function openLightbox(index) {
+  state.lbIndex = index;
+  const photo = state.photos[index];
+  if (!photo) return;
+  const img = $("#lb-img");
+  img.src = photo.thumb;                 // instant, then upgrade
+  const full = new Image();
+  full.onload = () => { if (state.lbIndex === index) img.src = photo.image; };
+  full.src = photo.image;
+  $("#lb-name").textContent = photo.name;
+  $("#lb-caption").textContent =
+    `${index + 1} מתוך ${state.photos.length} מוצגות`;
+  $("#lb-meta").innerHTML =
+    `${esc(photo.source_label)}<br>📅 ${fmtDate(photo.mtime)}<br>` +
+    `📐 ${photo.width || "?"}×${photo.height || "?"} · ${fmtBytes(photo.size)}` +
+    (photo.remote_path ? `<br>📱 ${esc(photo.remote_path)}` : "");
+  $("#lb-tags").innerHTML = [
+    ...photo.people.map((n) => `<span class="chip">👤 ${esc(n)}</span>`),
+    ...photo.tags.map((t) => `<span class="chip">${esc(t.tag)}</span>`),
+  ].join("") || `<span class="chip-empty">אין תגים עדיין</span>`;
+  $("#lb-caption-text").textContent = photo.caption || "";
+  $("#lb-path").textContent = photo.path;
+  $("#lb-select").textContent =
+    state.selected.has(photo.path) ? "✓ נבחרה — בטל בחירה" : "בחר תמונה";
+  $("#lightbox").hidden = false;
+  document.body.style.overflow = "hidden";
+}
+function closeLightbox() {
+  $("#lightbox").hidden = true;
+  state.lbIndex = -1;
+  document.body.style.overflow = "";
+}
+function lbStep(delta) {
+  const next = state.lbIndex + delta;
+  if (next >= 0 && next < state.photos.length) openLightbox(next);
+  else if (delta > 0 && state.hasMore) {
+    load(false).then(() => openLightbox(state.lbIndex + 1));
+  }
+}
+$("#lb-close").onclick = closeLightbox;
+$(".lb-backdrop").onclick = closeLightbox;
+$("#lb-prev").onclick = () => lbStep(-1);
+$("#lb-next").onclick = () => lbStep(1);
+$("#lb-select").onclick = () => {
+  const photo = state.photos[state.lbIndex];
+  toggleSelect(photo.path, null);
+  renderGrid(true);
+  openLightbox(state.lbIndex);
+};
+$("#lb-tag").onclick = () =>
+  tagSelected([state.photos[state.lbIndex].path]);
+$("#lb-delete").onclick = () =>
+  deleteSelected([state.photos[state.lbIndex].path], false);
+$("#lb-reveal").onclick = async () => {
+  try {
+    const r = await api("/api/reveal", {
+      method: "POST",
+      body: JSON.stringify({path: state.photos[state.lbIndex].path}),
+    });
+    if (r.error) toast(r.error, "error");
+  } catch (e) { toast(e.message, "error"); }
+};
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    // Close only the topmost layer, and always settle the promise.
+    if (!$("#confirm-dialog").hidden) closeConfirm(null);
+    else if (!$("#scan-dialog").hidden) $("#scan-dialog").hidden = true;
+    else if (!$("#lightbox").hidden) closeLightbox();
+    return;
+  }
+  if (!$("#lightbox").hidden) {
+    if (e.key === "ArrowLeft") lbStep(1);    // RTL: left = next
+    if (e.key === "ArrowRight") lbStep(-1);
+  }
+  if (e.key === "/" && document.activeElement !== $("#search")) {
+    e.preventDefault();
+    $("#search").focus();
+  }
+});
+
+/* ---------------------------------------------------------- filters */
+$$(".nav-item").forEach((btn) => {
+  btn.onclick = () => {
+    $$(".nav-item").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.view = btn.dataset.view;
+    $("#sidebar").classList.remove("open");
+    load();
+  };
+});
+let searchTimer = null;
+$("#search").addEventListener("input", (e) => {
+  $("#search-clear").hidden = !e.target.value;
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    state.q = e.target.value.trim();
+    load();
+  }, 320);
+});
+$("#search-clear").onclick = () => {
+  $("#search").value = "";
+  $("#search-clear").hidden = true;
+  state.q = "";
+  load();
+};
+$("#sort").onchange = (e) => { state.sort = e.target.value; load(); };
+$("#empty-clear").onclick = () => {
+  state.q = state.source = state.category = state.person = "";
+  $("#search").value = "";
+  load();
+};
+$("#load-more").onclick = () => load(false);
+new IntersectionObserver((entries) => {
+  if (entries[0].isIntersecting && state.hasMore && !state.loading)
+    load(false);
+}).observe($("#grid-sentinel"));
+
+const chips = $("#quick-chips");
+for (const q of QUICK) {
+  const b = document.createElement("button");
+  b.className = "chip";
+  b.textContent = q;
+  b.onclick = () => {
+    $("#search").value = q;
+    $("#search-clear").hidden = false;
+    state.q = q;
+    load();
+  };
+  chips.appendChild(b);
+}
+
+/* ---------------------------------------------------------- theme / menu */
+function setTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  localStorage.setItem("photo-sorter-theme", theme);
+  $("#theme-btn").textContent =
+    theme === "dark" ? "☀️ מצב בהיר" : "🌙 מצב כהה";
+}
+$("#theme-btn").onclick = () =>
+  setTheme(document.documentElement.dataset.theme === "dark"
+           ? "light" : "dark");
+setTheme(localStorage.getItem("photo-sorter-theme") || "dark");
+$("#menu-btn").onclick = () => $("#sidebar").classList.toggle("open");
+
+/* ---------------------------------------------------------- scan jobs */
+$("#scan-btn").onclick = () => { $("#scan-dialog").hidden = false; };
+$$("[data-close]").forEach((el) => {
+  el.addEventListener("click", () => {
+    const modal = el.closest(".modal");
+    if (!modal) return;
+    if (modal.id === "confirm-dialog") closeConfirm(null);
+    else modal.hidden = true;
+  });
+});
+
+let jobTimer = null;
+async function startScan(kind) {
+  const path = $("#scan-path").value.trim();
+  if ((kind === "scan_folder" || kind === "takeout") && !path) {
+    toast("כתוב נתיב לתיקייה / Takeout קודם", "error");
+    $("#scan-path").focus();
+    return;
+  }
+  const options = {
+    clip: $("#opt-clip").checked,
+    allow_download: $("#opt-download").checked,
+    user_only: $("#opt-user-only").checked,
+    videos: $("#opt-videos").checked,
+    folder: path, source: path,
+  };
+  try {
+    const r = await api("/api/jobs", {
+      method: "POST", body: JSON.stringify({kind, options}),
+    });
+    if (r.error) return toast(r.error, "error");
+    $("#scan-dialog").hidden = true;
+    renderJob(r.job);
+    pollJob(r.job.id);
+  } catch (e) { toast(e.message, "error"); }
+}
+function fmtDuration(sec) {
+  if (sec == null) return "";
+  sec = Math.max(0, Math.round(sec));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60),
+        ss = sec % 60;
+  if (h) return `${h}:${String(m).padStart(2, "0")}:${String(ss).padStart(2, "0")} שעות`;
+  if (m) return `${m}:${String(ss).padStart(2, "0")} דקות`;
+  return `${ss} שניות`;
+}
+function fmtNum(n) { return (n ?? 0).toLocaleString("he-IL"); }
+
+function renderJob(job) {
+  const panel = $("#job-panel");
+  panel.hidden = false;
+  panel.className = job.status === "running"
+    ? (job.percent == null ? "indeterminate" : "")
+    : job.status;
+  $("#job-title").textContent =
+    `${job.title}${job.phase ? " · " + job.phase : ""}`;
+  $("#job-spin").textContent =
+    job.status === "done" ? "✅" : job.status === "error" ? "⚠️" : "⏳";
+  $("#job-percent").textContent =
+    job.percent != null ? `${Math.floor(job.percent)}%` : "";
+  $("#job-bar-fill").style.width =
+    job.percent != null ? `${job.percent}%` : "";
+  const counts = [];
+  if (job.total) counts.push(`נסרקו ${fmtNum(job.done)} מתוך ${fmtNum(job.total)} תמונות`);
+  else if (job.done) counts.push(`נסרקו ${fmtNum(job.done)} תמונות עד כה`);
+  if (job.found && job.found !== job.done)
+    counts.push(`נמצאו ${fmtNum(job.found)}`);
+  if (job.status === "done" && job.result) counts.push(job.result);
+  if (job.status === "error") counts.push(job.result || job.progress);
+  $("#job-counts").textContent = counts.join(" · ");
+  const meta = [];
+  if (job.source) meta.push(`מקור: ${job.source}`);
+  meta.push(`זמן שעבר: ${fmtDuration(job.elapsed_sec)}`);
+  if (job.status === "running" && job.eta_sec != null)
+    meta.push(`נותר משוער: ${fmtDuration(job.eta_sec)}`);
+  if (job.status === "running" && job.rate_per_sec)
+    meta.push(`${fmtNum(Math.round(job.rate_per_sec))} תמונות/שנייה`);
+  $("#job-meta").textContent = meta.join(" · ");
+  $("#job-current").textContent = job.current || "";
+  $("#job-current").title = job.current || "";
+  const log = $("#job-log");
+  log.textContent = (job.log || []).join("\n");
+  log.scrollTop = log.scrollHeight;
+  $("#job-hide").hidden = job.status === "running";
+}
+
+function pollJob(id) {
+  clearInterval(jobTimer);
+  const tick = async () => {
+    try {
+      const {job} = await api(`/api/job?id=${id}`);
+      renderJob(job);
+      if (job.status !== "running") {
+        clearInterval(jobTimer);
+        toast(job.result || job.progress,
+              job.status === "done" ? "success" : "error");
+        load();
+      }
+    } catch (e) {
+      clearInterval(jobTimer);
+      toast(e.message, "error");
+    }
+  };
+  tick();
+  jobTimer = setInterval(tick, 600);
+}
+$("#job-hide").onclick = () => { $("#job-panel").hidden = true; };
+
+/* Refresh mid-scan: re-attach to the running job's progress. */
+async function resumeActiveJob() {
+  try {
+    const {job} = await api("/api/job/active");
+    if (job) { renderJob(job); if (job.status === "running") pollJob(job.id); }
+  } catch (e) { /* no active job */ }
+}
+
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-scan]");
+  if (btn) startScan(btn.dataset.scan);
+});
+
+$("#sources-btn").onclick = async () => {
+  try {
+    const r = await api("/api/sources");
+    const lines = [
+      ...r.report.local_folders.map((f) => `• ${f.label}: ${f.path}`),
+      ...(r.report.phone_apps.length
+        ? ["", "אפליקציות גיבוי בטלפון:",
+           ...r.report.phone_apps.map((a) => `• ${a.name}`)]
+        : ["", r.devices.length ? "לא נמצאו אפליקציות גיבוי בטלפון"
+                                 : "לא מחובר טלפון ב-ADB"]),
+      "",
+      "Google Photos: הספרייה המלאה נכנסת דרך Takeout.",
+    ];
+    await askConfirm({title: "🔎 איפה עוד יש עותקים?",
+                      text: lines.join("\n"), okText: "סגור"});
+  } catch (e) { toast(e.message, "error"); }
+};
+$("#restore-btn").onclick = async () => {
+  try {
+    const r = await api("/api/restore", {method: "POST", body: "{}"});
+    toast(r.log.join(" · ") || "אין מה לשחזר");
+    load();
+  } catch (e) { toast(e.message, "error"); }
+};
+
+/* Clean initial state on every page load: no dialog, lightbox or
+   selection bar may be open at startup, whatever happened before. */
+function resetUiState() {
+  closeConfirm(null);
+  $("#scan-dialog").hidden = true;
+  $("#job-panel").hidden = true;
+  $("#lightbox").hidden = true;
+  state.lbIndex = -1;
+  state.selected.clear();
+  updateSelectionBar();
+  $("#confirm-title").textContent = "";
+  $("#confirm-text").textContent = "";
+  $("#confirm-input").value = "";
+  $("#confirm-permanent").checked = false;
+  $("#confirm-field").hidden = true;
+  $("#confirm-permanent-wrap").hidden = true;
+  document.body.style.overflow = "";
+}
+
+/* ---------------------------------------------------------- updates */
+async function showVersion() {
+  try {
+    const v = await api("/api/version");
+    $("#version-line").textContent = `גרסה ${v.version}`;
+  } catch (e) { /* version line is best-effort */ }
+}
+$("#update-btn").onclick = async () => {
+  try {
+    let info;
+    try {
+      info = await api("/api/update/check");
+    } catch (e) {
+      const answer = await askConfirm({
+        title: "🔄 ערוץ עדכונים",
+        text: "הדבק קישור קבוע ל-version.json (פעם אחת בלבד). " +
+              "אפשר גם תיקיית עדכונים מקומית. בלי קישור? " +
+              "גרור ZIP עדכון על update-from-zip.bat.",
+        input: {label: "קישור / נתיב תיקיית עדכונים"},
+        okText: "שמור ובדוק",
+      });
+      if (!answer || !answer.input) return;
+      await api("/api/update/set-url", {method: "POST",
+        body: JSON.stringify({url: answer.input})});
+      info = await api("/api/update/check");
+    }
+    if (!info.update_available) {
+      toast(`אתה על הגרסה האחרונה (${info.current}) 👑`);
+      return;
+    }
+    const answer = await askConfirm({
+      title: `🔄 גרסה חדשה ${info.latest}`,
+      text: `מותקן ${info.current}. ${info.changelog || ""}\n` +
+            "העדכון מחליף קבצי תוכנית בלבד — האינדקס, ההגדרות " +
+            "והתמונות לא נוגעים. הגרסה הקודמת מגובה אוטומטית.",
+      okText: "עדכן עכשיו",
+    });
+    if (!answer) return;
+    const r = await api("/api/update/apply", {method: "POST",
+      body: JSON.stringify({confirm: true})});
+    toast(`עודכן לגרסה ${r.version} 🎉 סגור את הגלריה מהכפתור בממשק (⏻) ` +
+          "ופתח שוב מהאייקון בשולחן העבודה.");
+    $("#shutdown-btn").onclick = async () => {
+  const answer = await askConfirm({
+    title: "⏻ לסגור את הגלריה?",
+    text: "השרת המקומי ייסגר. לפתיחה מחדש: לחיצה על האייקון " +
+          "\"גלריית התמונות שלי\" בשולחן העבודה.",
+    okText: "כן, סגור",
+  });
+  if (!answer) return;
+  try {
+    await api("/api/shutdown", {method: "POST",
+      body: JSON.stringify({confirm: true})});
+  } catch (e) { /* server may already be down */ }
+  document.body.innerHTML =
+    '<div style="display:grid;place-items:center;height:100vh;' +
+    'font-family:inherit;text-align:center;padding:24px">' +
+    '<div><div style="font-size:64px">👑</div>' +
+    '<h1>הגלריה נסגרה, חיים המלך</h1>' +
+    '<p>לפתיחה מחדש לחץ על האייקון בשולחן העבודה.</p></div></div>';
+};
+showVersion();
+  } catch (e) { toast(e.message, "error"); }
+};
+$("#shutdown-btn").onclick = async () => {
+  const answer = await askConfirm({
+    title: "⏻ לסגור את הגלריה?",
+    text: "השרת המקומי ייסגר. לפתיחה מחדש: לחיצה על האייקון " +
+          "\"גלריית התמונות שלי\" בשולחן העבודה.",
+    okText: "כן, סגור",
+  });
+  if (!answer) return;
+  try {
+    await api("/api/shutdown", {method: "POST",
+      body: JSON.stringify({confirm: true})});
+  } catch (e) { /* server may already be down */ }
+  document.body.innerHTML =
+    '<div style="display:grid;place-items:center;height:100vh;' +
+    'font-family:inherit;text-align:center;padding:24px">' +
+    '<div><div style="font-size:64px">👑</div>' +
+    '<h1>הגלריה נסגרה, חיים המלך</h1>' +
+    '<p>לפתיחה מחדש לחץ על האייקון בשולחן העבודה.</p></div></div>';
+};
+showVersion();
+
+resetUiState();
+load();
+resumeActiveJob();

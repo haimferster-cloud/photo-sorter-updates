@@ -1,0 +1,15 @@
+# Required in practice (dimensions, blur, perceptual hash, thumbnails)
+Pillow>=10.0
+# Optional HEIC support
+# pillow-heif>=0.16
+# Optional face clusters (local detection, user names the clusters)
+# opencv-python-headless>=4.9
+# Optional LOCAL CLIP tagging + free-text semantic search
+# (strong model on your Windows PC, offline after first download)
+# open-clip-torch>=2.24
+# Alternative CLIP backend:
+# transformers>=4.40
+# torch>=2.2
+# Heavy local model (accuracy first): pip install open-clip-torch
+# Optional VLM via Ollama (separate install): ollama pull qwen2.5vl:72b
+# Cloud (Drive/OneDrive/Photos) uses only the Python standard library.

@@ -1,0 +1,879 @@
+"""Modern local web gallery (localhost only, stdlib server).
+
+Replaces the old tkinter UI: a real photo-gallery experience in the
+browser — sidebar (sources / categories / people), big clean thumbnail
+grid, prominent free search, photo cards with tags, large lightbox
+preview, dark/light themes, Hebrew RTL, gentle animations.
+
+Safety model:
+- Binds 127.0.0.1 only. Nothing is exposed to the network.
+- Every /api/* call needs a per-run random token (embedded in the page
+  we serve), so other websites cannot drive the local server.
+- Images are served ONLY for paths that exist in the index.
+- Deletion requires an explicit confirm flag from the UI dialog and
+  defaults to the local trash folder (undoable).
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import mimetypes
+import os
+import secrets
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import webbrowser
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlparse
+
+from .categories import CATEGORIES
+from .core import (Index, LocalClipTagger, adb_delete, adb_devices,
+                   delete_files, delete_recommendations, duplicate_groups,
+                   restore_trash, scan_files, scan_folder, search,
+                   semantic_search, translate_query)
+
+WEB_DIR = Path(__file__).parent / "web"
+PAGE_SIZE = 240
+
+SOURCE_LABELS = {
+    "pc": "💻 המחשב",
+    "folder": "📁 תיקייה",
+    "google-drive": "☁️ Google Drive",
+    "onedrive": "☁️ OneDrive",
+    "google-photos-takeout": "🌈 Google Photos",
+}
+
+
+def source_label(source: str) -> str:
+    if source.startswith("adb:"):
+        return "📱 טלפון"
+    return SOURCE_LABELS.get(source, source)
+
+
+class Job:
+    """One background job with structured live progress for the UI.
+
+    The gallery shows this directly (percent, found/scanned/total,
+    current source, elapsed + ETA, progress bar) — the user never
+    needs a console window to see how a scan is doing.
+    """
+
+    def __init__(self, kind, title):
+        self.id = secrets.token_hex(6)
+        self.kind = kind
+        self.title = title
+        self.status = "running"      # running | done | error
+        self.progress = ""           # human line, e.g. "סורק 1,240"
+        self.log = []
+        self.result = ""
+        self.started = time.time()
+        self.finished = None
+        # structured progress (current phase)
+        self.phase = "מתחיל"
+        self.source = ""             # current source label
+        self.current = ""            # current file / folder
+        self.done = 0                # scanned in this phase
+        self.total = None            # total in this phase (None=unknown)
+        self.found = 0               # photos found so far (whole job)
+        self._phase_started = self.started
+        self._phase_done0 = 0
+
+    def say(self, line):
+        self.log.append(str(line))
+        self.progress = str(line)
+
+    def set_progress(self, done=None, total=None, found=None, phase=None,
+                     source=None, current=None):
+        now = time.time()
+        if phase is not None and phase != self.phase:
+            self.phase = phase
+            self._phase_started = now
+            self._phase_done0 = done if done is not None else 0
+            self.done = self._phase_done0
+            self.total = total
+        if total is not None:
+            if self.total is None and done:
+                # total just became known mid-phase: rebase ETA math
+                self._phase_started = now
+                self._phase_done0 = done
+            self.total = total
+        if done is not None:
+            if done < self.done:    # new sub-phase without a name
+                self._phase_started = now
+                self._phase_done0 = done
+            self.done = done
+        if found is not None:
+            self.found = max(self.found, found)
+        if source is not None:
+            self.source = source
+        if current is not None:
+            self.current = str(current)
+
+    def finish(self, status, result):
+        self.status = status
+        self.result = result
+        self.finished = time.time()
+        if status == "done" and self.total:
+            self.done = self.total
+        self.say(result if status == "done" else f"שגיאה: {result}")
+
+    def as_dict(self):
+        now = self.finished or time.time()
+        elapsed = max(0.0, now - self.started)
+        percent = None
+        eta = None
+        rate = None
+        if self.status == "done":
+            percent = 100.0
+        elif self.total:
+            percent = min(99.9, 100.0 * self.done / self.total)
+            worked = self.done - self._phase_done0
+            phase_elapsed = now - self._phase_started
+            if worked > 0 and phase_elapsed > 1.0 and self.done < self.total:
+                rate = worked / phase_elapsed
+                eta = (self.total - self.done) / rate
+        return {"id": self.id, "kind": self.kind, "title": self.title,
+                "status": self.status, "progress": self.progress,
+                "log": self.log[-40:], "result": self.result,
+                "phase": self.phase, "source": self.source,
+                "current": self.current,
+                "done": self.done, "total": self.total,
+                "found": self.found,
+                "percent": (round(percent, 1) if percent is not None
+                            else None),
+                "elapsed_sec": round(elapsed),
+                "eta_sec": (round(eta) if eta is not None else None),
+                "rate_per_sec": (round(rate, 1) if rate else None)}
+
+
+class Gallery:
+    def __init__(self, db_path: Path, trash_dir: Path):
+        self.db_path = Path(db_path)
+        self.trash_dir = Path(trash_dir)
+        self.token = secrets.token_urlsafe(24)
+        self.jobs = {}
+        self._jobs_lock = threading.Lock()
+        self.thumb_dir = self.db_path.parent / "thumbs"
+        self.thumb_dir.mkdir(parents=True, exist_ok=True)
+        self.on_shutdown = None      # set by run_web (no console needed)
+        Index(self.db_path)          # create schema up-front
+
+    # ------------------------------------------------------------ data
+    def _index(self):
+        return Index(self.db_path)
+
+    def _people(self):
+        from .people import People
+        return People(self.db_path)
+
+    def photo_dict(self, p, people_map, dup_group=None, reason=""):
+        return {
+            "path": p.path,
+            "name": Path(p.path).name,
+            "folder": str(Path(p.path).parent),
+            "size": p.size, "mtime": p.mtime,
+            "width": p.width, "height": p.height,
+            "source": p.source, "source_label": source_label(p.source),
+            "tags": [{"tag": t["tag"], "score": t.get("score", 0)}
+                     for t in p.tags],
+            "people": sorted(set(list(p.people) +
+                                 people_map.get(p.path, []))),
+            "caption": p.caption or "",
+            "remote_path": p.remote_path or "",
+            "cloud_id": p.cloud_id or "",
+            "dup_group": dup_group, "reason": reason,
+            "thumb": f"/api/thumb?path={quote(p.path)}&t={self.token}",
+            "image": f"/api/image?path={quote(p.path)}&t={self.token}",
+        }
+
+    def state(self, q="", source="", category="", person="", view="all",
+              sort="new", offset=0, limit=PAGE_SIZE):
+        index = self._index()
+        people = self._people()
+        photos = index.all()
+        people_map = people.all_map()
+
+        sources = Counter(p.source for p in photos)
+        cat_counts = Counter(t for p in photos for t in p.tag_names())
+        groups = duplicate_groups(photos)
+        recs = delete_recommendations(photos)
+        dup_paths = {p.path for g in groups for p in g}
+
+        # ---- filter pipeline
+        result = photos
+        reason_map, group_map = {}, {}
+        if view == "duplicates":
+            result = []
+            for gi, group in enumerate(groups, 1):
+                keep = max(group, key=lambda p: (p.width * p.height, p.size))
+                for p in group:
+                    group_map[p.path] = gi
+                    reason_map[p.path] = ("העותק המומלץ לשמירה"
+                                          if p.path == keep.path
+                                          else "עותק כפול")
+                    result.append(p)
+        elif view == "recommend":
+            result = []
+            for rec in recs:
+                reason_map[rec["photo"].path] = rec["reason"]
+                result.append(rec["photo"])
+        if source:
+            result = [p for p in result if p.source == source]
+        if category:
+            result = [p for p in result if category in p.tag_names()]
+        if person:
+            result = [p for p in result
+                      if person in p.people
+                      or person in people_map.get(p.path, [])]
+        if q:
+            result = search(result, q, people_map=people_map)
+
+        if sort == "old":
+            result.sort(key=lambda p: p.mtime)
+        elif sort == "big":
+            result.sort(key=lambda p: -p.size)
+        elif sort == "name":
+            result.sort(key=lambda p: Path(p.path).name.lower())
+        elif view == "duplicates":
+            result.sort(key=lambda p: (group_map.get(p.path, 0), -p.size))
+        else:
+            result.sort(key=lambda p: -p.mtime)
+
+        total = len(result)
+        page = result[offset:offset + limit]
+        return {
+            "total_index": len(photos),
+            "total": total,
+            "offset": offset,
+            "has_more": offset + limit < total,
+            "photos": [self.photo_dict(p, people_map,
+                                       dup_group=group_map.get(p.path),
+                                       reason=reason_map.get(p.path, ""))
+                       for p in page],
+            "sources": [{"id": s, "label": source_label(s), "count": n}
+                        for s, n in sources.most_common()],
+            "categories": [{"name": c, "count": cat_counts.get(c, 0)}
+                           for c in CATEGORIES],
+            "people": people.list_people(),
+            "stats": {
+                "photos": len(photos),
+                "bytes": sum(p.size for p in photos),
+                "dup_groups": len(groups),
+                "dup_copies": len(dup_paths),
+                "recommend": len(recs),
+                "sources": len(sources),
+            },
+        }
+
+    # ------------------------------------------------------------ images
+    def _indexed(self, path):
+        index = self._index()
+        row = index.db.execute("SELECT path FROM photos WHERE path=?",
+                               (path,)).fetchone()
+        return bool(row)
+
+    def thumb_bytes(self, path, width=480):
+        """Cached JPEG thumbnail (Pillow). Falls back to original file."""
+        p = Path(path)
+        if not self._indexed(path) or not p.exists():
+            return None, None
+        key = hashlib.sha1(
+            f"{path}|{p.stat().st_mtime}|{width}".encode()).hexdigest()
+        cached = self.thumb_dir / f"{key}.jpg"
+        if cached.exists():
+            return cached.read_bytes(), "image/jpeg"
+        try:
+            from PIL import Image, ImageOps
+            with Image.open(p) as im:
+                im = ImageOps.exif_transpose(im).convert("RGB")
+                im.thumbnail((width, width))
+                buf = io.BytesIO()
+                im.save(buf, "JPEG", quality=82)
+                data = buf.getvalue()
+            cached.write_bytes(data)
+            return data, "image/jpeg"
+        except Exception:
+            mime = mimetypes.guess_type(str(p))[0] or "application/octet-stream"
+            if mime.startswith("image/"):
+                return p.read_bytes(), mime
+            return None, None
+
+    def image_bytes(self, path, width=1920):
+        """Large preview: resized copy when huge, else the original."""
+        p = Path(path)
+        if not self._indexed(path) or not p.exists():
+            return None, None
+        mime = mimetypes.guess_type(str(p))[0] or ""
+        try:
+            from PIL import Image, ImageOps
+            with Image.open(p) as im:
+                if max(im.size) <= width and mime in ("image/jpeg",
+                                                      "image/png",
+                                                      "image/webp",
+                                                      "image/gif"):
+                    return p.read_bytes(), mime
+                im = ImageOps.exif_transpose(im).convert("RGB")
+                im.thumbnail((width, width))
+                buf = io.BytesIO()
+                im.save(buf, "JPEG", quality=90)
+                return buf.getvalue(), "image/jpeg"
+        except Exception:
+            if mime.startswith("image/"):
+                return p.read_bytes(), mime
+            return None, None
+
+    # ------------------------------------------------------------ actions
+    def tag_person(self, paths, name):
+        people = self._people()
+        n = people.tag_paths(paths, name)
+        return {"tagged": n, "name": name}
+
+    def delete(self, paths, everywhere=False, permanent=False):
+        """Approved deletion. Local -> trash (or permanent); optionally
+        also phone (ADB) and Drive/OneDrive copies of the same image."""
+        index = self._index()
+        photos = index.all()
+        by_path = {p.path: p for p in photos}
+        targets = [by_path[p] for p in paths if p in by_path]
+        copies = targets
+        if everywhere:
+            hashes = {p.sha256 for p in targets if p.sha256}
+            copies = [p for p in photos if p.sha256 in hashes] or targets
+        log = []
+        if everywhere:
+            from . import cloud
+            for p in copies:
+                if p.source.startswith("adb:") and p.remote_path:
+                    serial = p.source.split(":", 1)[1]
+                    log += adb_delete(serial, [p.remote_path], approved=True)
+                if p.source == "google-drive" and p.cloud_id:
+                    log.append(cloud.drive_delete(
+                        p.cloud_id, approved=True, permanent=permanent))
+                if p.source == "onedrive" and p.cloud_id:
+                    log.append(cloud.onedrive_delete(p.cloud_id,
+                                                     approved=True))
+                if p.source == "google-photos-takeout":
+                    log.append("Google Photos: אין מחיקת API — מחק ידנית "
+                               "ב-photos.google.com")
+        result = delete_files([p.path for p in copies], self.trash_dir,
+                              approved=True, permanent=permanent)
+        index.remove(result["deleted"])
+        return {"deleted": len(result["deleted"]),
+                "copies": len(copies), "log": log + result["log"]}
+
+    def restore(self):
+        return {"log": restore_trash(self.trash_dir)}
+
+    def reveal(self, path):
+        if not self._indexed(path):
+            return {"error": "הקובץ לא באינדקס"}
+        p = Path(path)
+        try:
+            if sys.platform.startswith("win"):
+                subprocess.Popen(["explorer", "/select,", str(p)])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", str(p)])
+            else:
+                subprocess.Popen(["xdg-open", str(p.parent)])
+            return {"ok": True}
+        except Exception as e:
+            return {"error": str(e)}
+
+    def sources_report(self):
+        from . import computer
+        from .sources import discover_all
+        devices, _ = adb_devices()
+        report = discover_all(serial=devices[0] if devices else "")
+        roots, _, _, info = computer.pc_roots()
+        return {"devices": devices, "report": report,
+                "drives": info["drives"],
+                "user_folders": info["user_folders"],
+                "roots": [str(r) for r in roots]}
+
+    def active_job(self):
+        """Latest running (or just-finished) job, so a page refresh
+        mid-scan re-attaches to the live progress panel."""
+        with self._jobs_lock:
+            jobs = sorted(self.jobs.values(), key=lambda j: j.started)
+        for job in reversed(jobs):
+            if job.status == "running":
+                return job.as_dict()
+        if jobs and time.time() - (jobs[-1].finished or 0) < 120:
+            return jobs[-1].as_dict()
+        return None
+
+    # ------------------------------------------------------------ jobs
+    def start_job(self, kind, options):
+        titles = {
+            "scan_pc": "סריקת כל המחשב",
+            "scan_folder": "סריקת תיקייה",
+            "phone": "משיכת כל הטלפון (ADB)",
+            "cloud_drive": "סריקת Google Drive",
+            "cloud_onedrive": "סריקת OneDrive",
+            "takeout": "ייבוא Google Takeout",
+            "cloud_auth_google": "חיבור Google",
+            "cloud_auth_microsoft": "חיבור Microsoft",
+            "cluster": "אשכולות פנים מקומיים",
+        }
+        with self._jobs_lock:
+            if any(j.status == "running" for j in self.jobs.values()):
+                return {"error": "כבר רצה משימה — חכה שתסתיים"}
+            job = Job(kind, titles.get(kind, kind))
+            self.jobs[job.id] = job
+        thread = threading.Thread(target=self._run_job,
+                                  args=(job, options or {}), daemon=True)
+        thread.start()
+        return {"job": job.as_dict()}
+
+    def _tagger(self, job, options):
+        if options.get("vlm"):
+            from .vlm import OllamaVlmTagger
+            vlm = OllamaVlmTagger(model=options["vlm"], log=job.say)
+            if vlm.available:
+                return vlm
+            job.say("VLM לא זמין, עובר ל-CLIP / חוקים")
+        if options.get("clip") or options.get("vlm"):
+            clip = LocalClipTagger(
+                preset=options.get("model", "auto"),
+                allow_download=bool(options.get("allow_download")),
+                device=options.get("device", "auto"), log=job.say)
+            if clip.available:
+                job.say(f"מודל CLIP מקומי פעיל: {clip.preset_used} "
+                        f"על {clip.device}")
+                return clip
+            job.say("אין מודל מקומי זמין — תיוג לפי חוקים. להתקנה: "
+                    "pip install open-clip-torch")
+        return None
+
+    def _store(self, job, index, photos, tagger, only_paths=None):
+        job.set_progress(found=len(photos))
+        if tagger:
+            todo = [p for p in photos
+                    if only_paths is None or p.path in only_paths]
+            job.set_progress(phase="מתייג עם המודל המקומי", done=0,
+                             total=len(todo), found=len(photos))
+            for i, photo in enumerate(todo, 1):
+                tagger.tag(photo)
+                if hasattr(tagger, "embed"):
+                    vec = tagger.embed(photo)
+                    if vec:
+                        index.set_embedding(photo.path, vec)
+                job.set_progress(done=i, current=photo.path)
+                if i % 50 == 0 or i == len(todo):
+                    job.say(f"מתייג {i:,}/{len(todo):,}")
+        job.set_progress(phase="שומר לאינדקס", done=len(photos),
+                         total=len(photos), found=len(photos))
+        index.upsert_many(photos)
+
+    def _run_job(self, job, options):
+        index = self._index()
+        result = ""
+        try:
+            kind = job.kind
+
+            def scanned(phase, source):
+                """progress(done, path) -> structured UI progress."""
+                def cb(n, path):
+                    job.set_progress(phase=phase, source=source, done=n,
+                                     found=n, current=path)
+                return cb
+
+            def listed(phase, source):
+                """progress(i, total) for explicit file lists."""
+                def cb(i, n):
+                    job.set_progress(phase=phase, source=source, done=i,
+                                     total=n, found=n)
+                return cb
+
+            if kind == "scan_pc":
+                from . import computer
+                existing = {p.path: p for p in index.all()}
+                job.say("מחפש תמונות בכל המחשב (אינקרמנטלי)...")
+                job.set_progress(phase="מחפש תמונות בכל הכוננים",
+                                 source="💻 המחשב", done=0, total=None)
+                photos, stats = computer.scan_pc(
+                    existing=existing,
+                    user_only=bool(options.get("user_only")),
+                    drives=options.get("drives") or None,
+                    include=options.get("include") or None,
+                    exclude=options.get("exclude") or None,
+                    include_videos=bool(options.get("videos")),
+                    progress=scanned("סורק תמונות מהמחשב", "💻 המחשב"),
+                    on_found=lambda n: job.set_progress(found=n, done=n),
+                    on_total=lambda n: job.set_progress(
+                        phase="סורק תמונות מהמחשב", done=0, total=n,
+                        found=n))
+                self._store(job, index, photos, self._tagger(job, options),
+                            only_paths=set(stats["changed_paths"]))
+                result = (f"מהמחשב: {len(photos):,} תמונות "
+                          f"({stats['new']:,} חדשות, "
+                          f"{stats['reused']:,} ללא שינוי). "
+                          f"באינדקס {index.count():,} מכל המקורות")
+            elif kind == "scan_folder":
+                folder = Path(options.get("folder", "")).expanduser()
+                if not folder.exists():
+                    raise ValueError(f"התיקייה לא קיימת: {folder}")
+                job.say(f"סורק {folder} ...")
+                job.set_progress(phase="מחפש תמונות בתיקייה",
+                                 source=f"📁 {folder}", done=0, total=None)
+                photos = scan_folder(
+                    folder, include_videos=bool(options.get("videos")),
+                    progress=scanned("סורק תמונות מהתיקייה",
+                                     f"📁 {folder}"),
+                    on_found=lambda n: job.set_progress(found=n, done=n),
+                    on_total=lambda n: job.set_progress(
+                        phase="סורק תמונות מהתיקייה", done=0, total=n,
+                        found=n))
+                self._store(job, index, photos, self._tagger(job, options))
+                result = (f"נסרקו {len(photos):,} תמונות מ-{folder}. "
+                          f"באינדקס {index.count():,}")
+            elif kind == "phone":
+                from .sources import adb_pull_all
+                devices, err = adb_devices()
+                if not devices:
+                    raise ValueError(err or "לא נמצא טלפון. חבר USB "
+                                            "והפעל USB debugging")
+                dest = self.db_path.parent / "phone_mirror"
+                job.say(f"מושך את כל התמונות מהטלפון {devices[0]} "
+                        "(כל /sdcard, כל האפליקציות)...")
+                job.set_progress(phase="ממפה תמונות בטלפון",
+                                 source="📱 טלפון", done=0, total=None)
+                paths, remote_map = adb_pull_all(
+                    devices[0], dest, log=job.say,
+                    include_videos=bool(options.get("videos")),
+                    progress=listed("מושך תמונות מהטלפון", "📱 טלפון"))
+                job.set_progress(phase="סורק את תמונות הטלפון", done=0,
+                                 total=len(paths), found=len(paths))
+                photos = scan_files(
+                    paths, source=f"adb:{devices[0]}",
+                    remote_map=remote_map,
+                    progress=listed("סורק את תמונות הטלפון", "📱 טלפון"))
+                self._store(job, index, photos, self._tagger(job, options))
+                result = (f"מהטלפון: {len(photos):,} תמונות מכל "
+                          f"התיקיות. באינדקס {index.count():,}")
+            elif kind in ("cloud_drive", "cloud_onedrive"):
+                from . import cloud
+                label = ("☁️ Google Drive" if kind == "cloud_drive"
+                         else "☁️ OneDrive")
+                job.set_progress(phase=f"רושם תמונות ב-{label}",
+                                 source=label, done=0, total=None)
+                if kind == "cloud_drive":
+                    paths, id_map = cloud.drive_mirror(
+                        log=job.say,
+                        progress=listed(f"מוריד מ-{label}", label))
+                    source = "google-drive"
+                else:
+                    paths, id_map = cloud.onedrive_mirror(
+                        log=job.say,
+                        progress=listed(f"מוריד מ-{label}", label))
+                    source = "onedrive"
+                photos = scan_files(
+                    paths, source=source, cloud_map=id_map,
+                    progress=listed(f"סורק תמונות מ-{label}", label))
+                self._store(job, index, photos, self._tagger(job, options))
+                result = (f"מהענן: {len(photos):,} תמונות. "
+                          f"באינדקס {index.count():,}")
+            elif kind == "takeout":
+                from . import cloud
+                source = Path(options.get("source", "")).expanduser()
+                if not source.exists():
+                    raise ValueError(f"לא קיים: {source}")
+                job.set_progress(phase="מייבא Google Takeout",
+                                 source="🌈 Google Photos", done=0,
+                                 total=None)
+                paths, info = cloud.takeout_import(source, log=job.say)
+                job.set_progress(found=len(paths))
+                photos = scan_files(
+                    paths, source="google-photos-takeout",
+                    progress=listed("סורק תמונות Takeout",
+                                    "🌈 Google Photos"))
+                for photo in photos:
+                    meta = info.get(photo.path, {})
+                    if meta.get("description"):
+                        photo.caption = meta["description"]
+                    if meta.get("people"):
+                        photo.people = meta["people"]
+                self._store(job, index, photos, self._tagger(job, options))
+                people = self._people()
+                for photo in photos:
+                    for name in photo.people:
+                        people.tag_paths([photo.path], name, source="takeout")
+                result = (f"יובאו {len(photos):,} תמונות מ-Takeout. "
+                          f"באינדקס {index.count():,}")
+            elif kind in ("cloud_auth_google", "cloud_auth_microsoft"):
+                from . import cloud
+                job.say("נפתח דפדפן לאישור חיבור...")
+                job.set_progress(phase="מחכה לאישור בדפדפן", done=0,
+                                 total=None)
+                if kind == "cloud_auth_google":
+                    cloud.google_auth()
+                    result = "מחובר ל-Google. עכשיו סרוק Google Drive"
+                else:
+                    cloud.microsoft_auth()
+                    result = "מחובר ל-Microsoft. עכשיו סרוק OneDrive"
+            elif kind == "cluster":
+                people = self._people()
+                job.set_progress(phase="מאשכל פנים מקומית", done=0,
+                                 total=None)
+                result_faces = people.cluster_faces(index.all(), log=job.say)
+                if result_faces["error"]:
+                    raise ValueError(result_faces["error"])
+                result = (f"נמצאו {len(result_faces['clusters'])} אשכולות "
+                          "פנים. תן שם מה-CLI: people name-cluster")
+            else:
+                raise ValueError(f"משימה לא מוכרת: {kind}")
+            job.finish("done", result)
+        except Exception as e:
+            job.finish("error", str(e))
+            traceback.print_exc()
+
+
+# ------------------------------------------------------------------ HTTP
+def make_handler(gallery: Gallery):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):        # keep console clean
+            pass
+
+        # -- helpers
+        def _send(self, code, data, ctype="application/json; charset=utf-8"):
+            if isinstance(data, (dict, list)):
+                data = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            elif isinstance(data, str):
+                data = data.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _authorized(self, params):
+            token = (self.headers.get("X-Photo-Token")
+                     or params.get("t", [""])[0])
+            return secrets.compare_digest(token or "", gallery.token)
+
+        def _body(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if not length:
+                return {}
+            try:
+                return json.loads(self.rfile.read(length) or b"{}")
+            except Exception:
+                return {}
+
+        # -- routes
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            params = parse_qs(parsed.query)
+            path = parsed.path
+            if path in ("/", "/index.html"):
+                html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+                html = html.replace("%%TOKEN%%", gallery.token)
+                return self._send(200, html, "text/html; charset=utf-8")
+            if path in ("/style.css", "/app.js"):
+                f = WEB_DIR / path.lstrip("/")
+                ctype = ("text/css" if path.endswith(".css")
+                         else "text/javascript")
+                return self._send(200, f.read_bytes(),
+                                  f"{ctype}; charset=utf-8")
+            if path in ("/favicon.ico", "/icon.png"):
+                icon = WEB_DIR / "icon.png"
+                if icon.exists():
+                    return self._send(200, icon.read_bytes(), "image/png")
+                return self._send(204, b"")
+            if not path.startswith("/api/"):
+                return self._send(404, {"error": "not found"})
+            if not self._authorized(params):
+                return self._send(403, {"error": "unauthorized"})
+            try:
+                if path == "/api/state":
+                    return self._send(200, gallery.state(
+                        q=params.get("q", [""])[0],
+                        source=params.get("source", [""])[0],
+                        category=params.get("category", [""])[0],
+                        person=params.get("person", [""])[0],
+                        view=params.get("view", ["all"])[0],
+                        sort=params.get("sort", ["new"])[0],
+                        offset=int(params.get("offset", ["0"])[0] or 0),
+                        limit=min(600, int(params.get("limit",
+                                                       [str(PAGE_SIZE)])[0]
+                                           or PAGE_SIZE))))
+                if path == "/api/thumb":
+                    data, mime = gallery.thumb_bytes(
+                        params.get("path", [""])[0])
+                    if data is None:
+                        return self._send(404, {"error": "no thumb"})
+                    return self._send(200, data, mime)
+                if path == "/api/image":
+                    data, mime = gallery.image_bytes(
+                        params.get("path", [""])[0])
+                    if data is None:
+                        return self._send(404, {"error": "no image"})
+                    return self._send(200, data, mime)
+                if path == "/api/job/active":
+                    return self._send(200, {"job": gallery.active_job()})
+                if path == "/api/job":
+                    job = gallery.jobs.get(params.get("id", [""])[0])
+                    if not job:
+                        return self._send(404, {"error": "no job"})
+                    return self._send(200, {"job": job.as_dict()})
+                if path == "/api/version":
+                    from . import updater
+                    return self._send(200, {
+                        "version": updater.current_version(),
+                        "update_url": updater.get_update_url()})
+                if path == "/api/update/check":
+                    from . import updater
+                    try:
+                        return self._send(200, updater.check_update())
+                    except Exception as e:
+                        return self._send(400, {"error": str(e)})
+                if path == "/api/sources":
+                    return self._send(200, gallery.sources_report())
+                return self._send(404, {"error": "not found"})
+            except Exception as e:
+                traceback.print_exc()
+                return self._send(500, {"error": str(e)})
+
+        def do_POST(self):
+            parsed = urlparse(self.path)
+            params = parse_qs(parsed.query)
+            if not self._authorized(params):
+                return self._send(403, {"error": "unauthorized"})
+            body = self._body()
+            try:
+                if parsed.path == "/api/jobs":
+                    return self._send(200, gallery.start_job(
+                        body.get("kind", ""), body.get("options", {})))
+                if parsed.path == "/api/delete":
+                    if not body.get("confirm"):
+                        return self._send(400, {
+                            "error": "חסר אישור מחיקה מפורש"})
+                    return self._send(200, gallery.delete(
+                        body.get("paths", []),
+                        everywhere=bool(body.get("everywhere")),
+                        permanent=bool(body.get("permanent"))))
+                if parsed.path == "/api/tag-person":
+                    name = (body.get("name") or "").strip()
+                    if not name or not body.get("paths"):
+                        return self._send(400, {"error": "צריך שם ותמונות"})
+                    return self._send(200, gallery.tag_person(
+                        body["paths"], name))
+                if parsed.path == "/api/update/set-url":
+                    from . import updater
+                    return self._send(200, {"update_url":
+                        updater.set_update_url(body.get("url", ""))})
+                if parsed.path == "/api/update/apply":
+                    if not body.get("confirm"):
+                        return self._send(400, {
+                            "error": "חסר אישור עדכון מפורש"})
+                    from . import updater
+                    try:
+                        return self._send(200, updater.apply_update())
+                    except Exception as e:
+                        return self._send(400, {"error": str(e)})
+                if parsed.path == "/api/update/rollback":
+                    if not body.get("confirm"):
+                        return self._send(400, {
+                            "error": "חסר אישור שחזור מפורש"})
+                    from . import updater
+                    try:
+                        return self._send(200, updater.rollback())
+                    except Exception as e:
+                        return self._send(400, {"error": str(e)})
+                if parsed.path == "/api/shutdown":
+                    if not body.get("confirm"):
+                        return self._send(400, {
+                            "error": "חסר אישור סגירה מפורש"})
+                    if gallery.on_shutdown:
+                        threading.Timer(0.3, gallery.on_shutdown).start()
+                    return self._send(200, {"ok": True,
+                                            "bye": "להתראות, חיים המלך 👑"})
+                if parsed.path == "/api/restore":
+                    return self._send(200, gallery.restore())
+                if parsed.path == "/api/reveal":
+                    return self._send(200, gallery.reveal(
+                        body.get("path", "")))
+                return self._send(404, {"error": "not found"})
+            except Exception as e:
+                traceback.print_exc()
+                return self._send(500, {"error": str(e)})
+
+    return Handler
+
+
+def _setup_file_log(db_path: Path):
+    """pythonw / hidden launch has no console: send prints, warnings
+    and tracebacks to ~/.photo_sorter/gallery.log instead of a black
+    window. When a real console exists (debug .bat / CLI) keep it."""
+    import warnings
+    warnings.filterwarnings("ignore", message=".*Palette images.*")
+    if sys.stdout is not None and sys.stderr is not None:
+        return None
+    try:
+        log_path = Path(db_path).parent / "gallery.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        stream = open(log_path, "a", encoding="utf-8", buffering=1)
+        sys.stdout = stream
+        sys.stderr = stream
+        print(f"--- gallery start {time.strftime('%Y-%m-%d %H:%M:%S')} ---")
+        return log_path
+    except Exception:
+        return None
+
+
+def _already_running(port):
+    """True if our gallery already serves on this port (double-click
+    on the desktop icon should just reopen the browser tab, not start
+    a second hidden server)."""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/",
+                                    timeout=1.5) as r:
+            return "גלריית התמונות" in r.read(65536).decode(
+                "utf-8", "ignore")
+    except Exception:
+        return False
+
+
+def run_web(db_path: Path, trash_dir: Path, port=8765, open_browser=True):
+    _setup_file_log(db_path)
+    url = f"http://127.0.0.1:{port}/"
+    if _already_running(port):
+        print(f"הגלריה כבר רצה: {url} — פותח דפדפן בלבד")
+        if open_browser:
+            webbrowser.open(url)
+        return
+    gallery = Gallery(db_path, trash_dir)
+    server = None
+    for candidate in [port] + list(range(port + 1, port + 20)):
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", candidate),
+                                         make_handler(gallery))
+            port = candidate
+            break
+        except OSError:
+            continue
+    if server is None:
+        raise RuntimeError("לא נמצא פורט פנוי לשרת המקומי")
+    url = f"http://127.0.0.1:{port}/"
+    gallery.on_shutdown = server.shutdown
+    print(f"גלריית התמונות פתוחה בכתובת: {url}")
+    print("הכול מקומי. סגירה מהכפתור בממשק (⏻) — בלי חלון שחור.")
+    if open_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        print("נסגר. להתראות, חיים המלך 👑")
