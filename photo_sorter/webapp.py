@@ -234,7 +234,7 @@ class Gallery:
         from .origin import app_for_path, classify_path
         if p.source.startswith("adb:"):
             origin = {"kind": "phone", "label": "📱 טלפון", "app": ""}
-        elif p.source in ("google-drive", "onedrive") and p.cloud_id:
+        elif p.source in ("google-drive", "onedrive", "dropbox") and p.cloud_id:
             origin = {"kind": "cloud_api",
                       "label": f"☁️ ענן (API) · {source_label(eff)}",
                       "app": ""}
@@ -526,6 +526,9 @@ class Gallery:
                 elif eff == "onedrive" and p.cloud_id:
                     log.append(cloud.onedrive_delete(p.cloud_id,
                                                      approved=True))
+                elif eff == "dropbox" and p.cloud_id:
+                    log.append(cloud.dropbox_delete(p.cloud_id,
+                                                    approved=True))
                 elif p.synced_source():
                     # Synced-folder copy: removing the local file
                     # (below, to trash/permanent) makes the sync
@@ -583,7 +586,7 @@ class Gallery:
         from . import computer
         from .sources import discover_all
         devices, adb_err = adb_devices()
-        from .sources import find_adb
+        from .sources import adb_status
         report = discover_all(serial=devices[0] if devices else "")
         roots, _, _, info = computer.pc_roots()
         from .origin import classify_folder
@@ -592,11 +595,108 @@ class Gallery:
         for folder in info["user_folders"]:
             if folder["exists"]:
                 folder["origin"] = classify_folder(folder["path"])
-        return {"devices": devices, "adb_installed": bool(find_adb()),
+        adb = adb_status()
+        return {"devices": devices, "adb_installed": adb["found"],
+                "adb_path": adb["path"], "adb_source": adb["source"],
+                "adb_searched": adb["searched"],
                 "adb_error": adb_err, "report": report,
                 "drives": info["drives"],
                 "user_folders": info["user_folders"],
                 "roots": [str(r) for r in roots]}
+
+    # ------------------------------------------------ cloud accounts 2.0.0
+    def cloud_accounts(self):
+        """Prominent accounts screen state + auto-popup decision.
+
+        Detection is metadata only: indexed copies per cloud source,
+        active synced folders on this PC, and unavailable cloud
+        sources from the last discovery plan. Connecting/discovery
+        never downloads a cloud photo to the computer."""
+        from . import cloud
+        detected = {}
+        try:
+            counts = Counter(p.effective_source()
+                             for p in self._index().all())
+        except Exception:
+            counts = Counter()
+        for source_id, label in (("google-drive", "Google Drive"),
+                                 ("onedrive", "OneDrive"),
+                                 ("dropbox", "Dropbox"),
+                                 ("icloud", "iCloud"),
+                                 ("samsung", "Samsung")):
+            if counts.get(source_id):
+                detected[source_id] = (
+                    f"יש {counts[source_id]:,} תמונות מהמקור הזה "
+                    "כבר באינדקס")
+        if counts.get("google-photos-takeout"):
+            detected["google-photos"] = (
+                f"יובאו {counts['google-photos-takeout']:,} תמונות "
+                "מ-Takeout")
+        try:
+            from .origin import classify_folder
+            from .sources import discover_local_sync_folders
+            for folder in discover_local_sync_folders():
+                origin = classify_folder(folder["path"])
+                provider = origin.get("provider") or ""
+                if origin.get("kind") == "synced_active" and provider:
+                    detected.setdefault(
+                        provider,
+                        f"זוהתה תיקייה מסונכרנת פעילה: {folder['path']} "
+                        "(לא נסרקת דרך המחשב, כדי לא להוריד מהענן)")
+        except Exception:
+            pass
+        try:
+            plan = (self._queue().load_plan() or {}).get("plan") or {}
+            for item in plan.get("unavailable", []):
+                provider = item.get("provider") or item.get("source")
+                if provider in cloud.PROVIDER_BY_ID:
+                    detected.setdefault(provider, item.get("reason", ""))
+        except Exception:
+            pass
+        state = cloud.accounts_state(detected)
+        settings = load_settings(self.db_path)
+        snoozed_until = float(settings.get("cloud_prompt_snoozed_until")
+                              or 0)
+        state["prompt"] = bool(state["attention"]) and \
+            time.time() > snoozed_until
+        state["snoozed_until"] = snoozed_until
+        from .sources import adb_status
+        state["adb"] = adb_status()
+        return state
+
+    def cloud_save_config(self, service, client_id, client_secret=""):
+        from . import cloud
+        try:
+            result = cloud.save_config(service, client_id, client_secret)
+        except ValueError as e:
+            return {"error": str(e)}
+        return {**result, **self.cloud_accounts()}
+
+    def cloud_connect(self, service):
+        from . import cloud
+        if service not in cloud.OAUTH_SERVICES:
+            return {"error": "לשירות הזה אין חיבור OAuth חיצוני — "
+                             "ראה את ההוראות בכרטיס שלו במסך החשבונות"}
+        cfg = cloud.load_config().get(service) or {}
+        if not cfg.get("client_id"):
+            return {"error": "קודם השלם את ההגדרה החד-פעמית בכרטיס "
+                             "השירות (Client ID), שמור, ואז לחץ חבר",
+                    "needs_setup": True, "service": service}
+        return self.start_job(f"cloud_auth_{service}", {})
+
+    def cloud_disconnect(self, service):
+        from . import cloud
+        try:
+            result = cloud.disconnect(service)
+        except ValueError as e:
+            return {"error": str(e)}
+        return {**result, **self.cloud_accounts()}
+
+    def cloud_dismiss_prompt(self, days=7):
+        until = time.time() + max(1, int(days or 7)) * 86400
+        save_settings(self.db_path,
+                      {"cloud_prompt_snoozed_until": until})
+        return {"ok": True, "snoozed_until": until}
 
     def active_job(self):
         """Latest running (or just-finished) job, so a page refresh
@@ -672,12 +772,16 @@ class Gallery:
                 job.say(f"⚠️ תיקייה מסונכרנת הוחרגה מסריקת המחשב "
                         f"(לא נפתחה, לא הורדה): {skipped} — "
                         "תיסרק רק דרך הענן באישור נפרד")
+                from .origin import provider_for_path
                 unavailable.append({
                     "source": "synced-folder",
+                    "provider": provider_for_path(skipped) or "",
+                    "action": "connect_cloud",
                     "label": f"☁️ תיקייה מסונכרנת: {skipped}",
                     "reason": "הוחרגה מסריקת המחשב כדי לא להוריד "
-                              "תמונות מהענן. אשר את מקור הענן "
-                              "בנפרד כדי לסרוק דרך ה-API."})
+                              "תמונות מהענן. חבר את החשבון במסך "
+                              "☁️ חיבור חשבונות ענן ואשר את מקור "
+                              "הענן בנפרד כדי לסרוק דרך ה-API."})
             if pc_stats.get("placeholder_skipped"):
                 job.say(f"⚠️ דולגו {pc_stats['placeholder_skipped']:,} "
                         "קבצי cloud placeholder (Files On-Demand) "
@@ -701,20 +805,28 @@ class Gallery:
                 if _sync_src(folder):
                     unavailable.append({
                         "source": "synced-folder",
+                        "provider": _origin.get("provider") or "",
+                        "action": "connect_cloud",
                         "label": f"☁️ תיקייה מסונכרנת: {folder}",
                         "reason": "לא נסרקת מקומית כדי לא להוריד "
-                                  "מהענן. אשר מקור ענן בנפרד."})
+                                  "מהענן. חבר חשבון במסך ☁️ חיבור "
+                                  "חשבונות ענן ואשר מקור ענן בנפרד."})
                     job.say(f"⚠️ {folder} היא תיקייה מסונכרנת — "
                             "לא נסרקת דרך המחשב")
                 for root, _dirs, files in os.walk(folder):
                     for d in list(_dirs):
                         if _sync_src(Path(root) / d):
+                            from .origin import provider_for_path
                             unavailable.append({
                                 "source": "synced-folder",
+                                "provider": provider_for_path(
+                                    Path(root) / d) or "",
+                                "action": "connect_cloud",
                                 "label": f"☁️ תיקייה מסונכרנת: {Path(root) / d}",
                                 "reason": "הוחרגה מסריקת המחשב כדי לא "
-                                          "להוריד מהענן. אשר מקור ענן "
-                                          "בנפרד כדי לסרוק דרך ה-API."})
+                                          "להוריד מהענן. חבר חשבון במסך "
+                                          "☁️ חיבור חשבונות ענן ואשר "
+                                          "מקור ענן בנפרד."})
                     _dirs[:] = [d for d in _dirs
                                 if not _sync_src(Path(root) / d)]
                     if _sync_src(root):
@@ -761,18 +873,28 @@ class Gallery:
                         "reason": reason,
                         "action": "install_adb" if not find_adb() else ""})
             else:
-                from .sources import find_adb
-                reason = err or ("לא מחובר טלפון ב-ADB. חבר USB, "
-                                 "הפעל USB debugging, ואשר את המחשב "
-                                 "בטלפון. שאר המקורות ממשיכים כרגיל.")
+                from .sources import adb_status
+                adb = adb_status()
+                if adb["found"]:
+                    reason = (f"נמצא ADB קיים במחשב: {adb['path']} "
+                              f"({adb['source']}) — לא הורד כלום. "
+                              "אבל לא מחובר טלפון: חבר USB, הפעל "
+                              "USB debugging, ואשר את המחשב בטלפון. "
+                              "שאר המקורות ממשיכים כרגיל.")
+                else:
+                    reason = err or ("לא מחובר טלפון ב-ADB. חבר USB, "
+                                     "הפעל USB debugging, ואשר את "
+                                     "המחשב בטלפון.")
                 job.say(f"⚠️ {reason}")
                 unavailable.append({
                     "source": "phone", "label": "📱 טלפון",
-                    "reason": reason,
-                    "action": "install_adb" if not find_adb() else ""})
+                    "reason": reason, "adb_path": adb["path"],
+                    "adb_source": adb["source"],
+                    "action": "install_adb" if not adb["found"] else ""})
         for scope_name, source_id, label in (
                 ("cloud_drive", "google-drive", "☁️ Google Drive"),
-                ("cloud_onedrive", "onedrive", "☁️ OneDrive")):
+                ("cloud_onedrive", "onedrive", "☁️ OneDrive"),
+                ("cloud_dropbox", "dropbox", "📦 Dropbox")):
             if scope not in ("all", scope_name):
                 continue
             try:
@@ -788,6 +910,17 @@ class Gallery:
                         add(local, source_id, it.get("size"),
                             cloud._iso_epoch(it.get("modifiedTime")),
                             cloud_id=it["id"])
+                elif source_id == "dropbox":
+                    listed = cloud.dropbox_list_images(log=job.say)
+                    base = cloud.MIRROR / "dropbox"
+                    for it in listed:
+                        fid = it.get("id") or it.get("path_lower", "")
+                        safe = "".join(c for c in fid if c.isalnum())[:16]
+                        local = base / f"{safe}_{it.get('name') or 'photo'}"
+                        add(local, source_id, it.get("size"),
+                            cloud._iso_epoch(it.get("server_modified") or
+                                             it.get("client_modified")),
+                            cloud_id=fid)
                 else:
                     listed = cloud.onedrive_list_images(log=job.say)
                     base = cloud.MIRROR / "onedrive"
@@ -801,14 +934,18 @@ class Gallery:
             except Exception as e:
                 if scope == scope_name:
                     raise
-                unavailable.append({"source": source_id, "label": label,
-                                    "reason": f"לא מחובר / לא זמין: {e}"})
+                unavailable.append({
+                    "source": source_id, "provider": source_id,
+                    "action": "connect_cloud", "label": label,
+                    "reason": f"לא מחובר / לא זמין: {e} — חבר במסך "
+                              "☁️ חיבור חשבונות ענן. החיבור והאיתור "
+                              "לא מורידים תמונות למחשב."})
         items.sort(key=lambda it: (it["tier"], -it["mtime"], it["path"]))
         summary = summarize_items(items, existing_norm)
         sources = []
         for src, s in sorted(summary["by_source"].items(),
                              key=lambda kv: -kv[1]["count"]):
-            is_cloud = src in ("google-drive", "onedrive")
+            is_cloud = src in ("google-drive", "onedrive", "dropbox")
             sources.append({"id": src, "label": source_label(src),
                             "cloud": is_cloud,
                             "warning": ("⚠️ מקור ענן: אישור נפרד. "
@@ -844,7 +981,7 @@ class Gallery:
             return {"error": "בחר לפחות מקור אחד לאישור"}
         # Separate permission per cloud source: approving the PC
         # never approves downloading from OneDrive/Drive.
-        cloud_wanted = wanted & {"google-drive", "onedrive"}
+        cloud_wanted = wanted & {"google-drive", "onedrive", "dropbox"}
         if cloud_wanted and not cloud_wanted.issubset(
                 set(cloud_confirm or [])):
             return {"error": "מקור ענן דורש אישור נפרד: סמן במפורש "
@@ -993,7 +1130,7 @@ class Gallery:
                 if ok and item["mtime"]:
                     os.utime(path, (item["mtime"], item["mtime"]))
                 return ok
-            if source in ("google-drive", "onedrive") and source not in \
+            if source in ("google-drive", "onedrive", "dropbox") and source not in \
                     (item.get("options", {}).get("cloud_approved") or []):
                 job.say(f"⚠️ דולג: {source} לא אושר בנפרד להורדה")
                 return False
@@ -1003,6 +1140,9 @@ class Gallery:
             elif source == "onedrive" and item.get("cloud_id"):
                 from . import cloud
                 cloud.onedrive_download(item["cloud_id"], path)
+            elif source == "dropbox" and item.get("cloud_id"):
+                from . import cloud
+                cloud.dropbox_download(item["cloud_id"], path)
             else:
                 return path.exists()
             if item["mtime"] and path.exists():
@@ -1311,9 +1451,11 @@ class Gallery:
             "phone": "בדיקת שינויים בטלפון (ADB)",
             "cloud_drive": "סריקת Google Drive",
             "cloud_onedrive": "סריקת OneDrive",
+            "cloud_dropbox": "סריקת Dropbox",
             "takeout": "ייבוא Google Takeout",
-            "cloud_auth_google": "חיבור Google",
-            "cloud_auth_microsoft": "חיבור Microsoft",
+            "cloud_auth_google": "חיבור חשבון Google",
+            "cloud_auth_microsoft": "חיבור חשבון Microsoft / OneDrive",
+            "cloud_auth_dropbox": "חיבור חשבון Dropbox",
             "cluster": "אשכולות פנים מקומיים",
             "discover": "שלב 1: איתור כל התמונות בכל המקורות",
             "deep": "שלב 3: סריקה עמוקה בצ'אנקים ברקע",
@@ -1416,12 +1558,23 @@ class Gallery:
             elif kind == "engine-install":
                 result = self._engine_install_job(job, options)
             elif kind == "adb-install":
-                from .sources import install_platform_tools
-                job.set_progress(phase="מוריד platform-tools רשמי מ-Google",
-                                 source="📱 ADB", total=None)
-                adb_path = install_platform_tools(log=job.say)
+                from .sources import adb_status, install_platform_tools
+                existing = adb_status(force_search=True)
+                if existing["found"]:
+                    # Already on this computer: use it, download nothing.
+                    job.say(f"נמצא ADB קיים: {existing['path']} "
+                            f"({existing['source']}) — לא הורד כלום.")
+                    adb_path = existing["path"]
+                    verb = "נמצא ADB קיים במחשב"
+                else:
+                    job.set_progress(
+                        phase="לא נמצא ADB במחשב — מוריד platform-tools "
+                              "רשמי מ-Google (באישורך)",
+                        source="📱 ADB", total=None)
+                    adb_path = install_platform_tools(log=job.say)
+                    verb = "ADB הותקן"
                 devices, _err = adb_devices()
-                result = (f"ADB הותקן ({adb_path}). " +
+                result = (f"{verb}: {adb_path}. " +
                           (f"מחובר טלפון: {', '.join(devices)}" if devices
                            else "עכשיו חבר טלפון ב-USB, הפעל USB "
                                 "debugging, אשר את המחשב, וסרוק שוב."))
@@ -1517,10 +1670,12 @@ class Gallery:
                 result = (f"מהטלפון: {len(photos):,} תמונות · "
                           f"{changes_summary(stats)}. "
                           f"באינדקס {index.count():,}")
-            elif kind in ("cloud_drive", "cloud_onedrive"):
+            elif kind in ("cloud_drive", "cloud_onedrive",
+                          "cloud_dropbox"):
                 from . import cloud
-                label = ("☁️ Google Drive" if kind == "cloud_drive"
-                         else "☁️ OneDrive")
+                label = {"cloud_drive": "☁️ Google Drive",
+                         "cloud_onedrive": "☁️ OneDrive",
+                         "cloud_dropbox": "📦 Dropbox"}[kind]
                 job.set_progress(phase=f"בודק שינויים ב-{label}",
                                  source=label, done=0, total=None)
                 mirror_stats = {}
@@ -1529,6 +1684,11 @@ class Gallery:
                         log=job.say, stats_out=mirror_stats,
                         progress=listed(f"בודק שינויים ב-{label}", label))
                     source = "google-drive"
+                elif kind == "cloud_dropbox":
+                    paths, id_map = cloud.dropbox_mirror(
+                        log=job.say, stats_out=mirror_stats,
+                        progress=listed(f"בודק שינויים ב-{label}", label))
+                    source = "dropbox"
                 else:
                     paths, id_map = cloud.onedrive_mirror(
                         log=job.say, stats_out=mirror_stats,
@@ -1582,17 +1742,21 @@ class Gallery:
                 result = (f"יובאו {len(photos):,} תמונות מ-Takeout · "
                           f"{changes_summary(stats)}. "
                           f"באינדקס {index.count():,}")
-            elif kind in ("cloud_auth_google", "cloud_auth_microsoft"):
+            elif kind.startswith("cloud_auth_"):
                 from . import cloud
-                job.say("נפתח דפדפן לאישור חיבור...")
-                job.set_progress(phase="מחכה לאישור בדפדפן", done=0,
-                                 total=None)
-                if kind == "cloud_auth_google":
-                    cloud.google_auth()
-                    result = "מחובר ל-Google. עכשיו סרוק Google Drive"
-                else:
-                    cloud.microsoft_auth()
-                    result = "מחובר ל-Microsoft. עכשיו סרוק OneDrive"
+                service = kind[len("cloud_auth_"):]
+                label = {"google": "Google",
+                         "microsoft": "Microsoft / OneDrive",
+                         "dropbox": "Dropbox"}.get(service, service)
+                job.say(f"נפתח דפדפן לאישור חיבור {label}...")
+                job.set_progress(phase=f"מחכה לאישור {label} בדפדפן",
+                                 done=0, total=None)
+                account = cloud.connect(service)
+                who = account.get("email") or account.get("name") or ""
+                result = (f"מחובר ל-{label}" +
+                          (f" ({who})" if who else "") +
+                          ". החיבור לא הוריד שום תמונה. עכשיו אפשר "
+                          "לאתר תמונות בענן (מטא-דאטה בלבד).")
             elif kind == "cluster":
                 people = self._people()
                 job.set_progress(phase="מאשכל פנים מקומית", done=0,
@@ -1729,6 +1893,8 @@ def make_handler(gallery: Gallery):
                     return self._send(200, gallery.face_clusters())
                 if path == "/api/sources":
                     return self._send(200, gallery.sources_report())
+                if path == "/api/cloud/accounts":
+                    return self._send(200, gallery.cloud_accounts())
                 if path == "/api/origin":
                     result = gallery.origin_map(
                         params.get("path", [""])[0])
@@ -1746,6 +1912,35 @@ def make_handler(gallery: Gallery):
                 return self._send(403, {"error": "unauthorized"})
             body = self._body()
             try:
+                if parsed.path == "/api/cloud/config":
+                    if not body.get("confirm"):
+                        return self._send(400, {
+                            "error": "חסר אישור שמירת הגדרת חיבור"})
+                    result = gallery.cloud_save_config(
+                        body.get("service", ""),
+                        body.get("client_id", ""),
+                        body.get("client_secret", ""))
+                    return self._send(
+                        400 if result.get("error") else 200, result)
+                if parsed.path == "/api/cloud/connect":
+                    if not body.get("confirm"):
+                        return self._send(400, {
+                            "error": "חסר אישור חיבור חשבון"})
+                    result = gallery.cloud_connect(
+                        body.get("service", ""))
+                    return self._send(
+                        400 if result.get("error") else 200, result)
+                if parsed.path == "/api/cloud/disconnect":
+                    if not body.get("confirm"):
+                        return self._send(400, {
+                            "error": "חסר אישור ניתוק חשבון"})
+                    result = gallery.cloud_disconnect(
+                        body.get("service", ""))
+                    return self._send(
+                        400 if result.get("error") else 200, result)
+                if parsed.path == "/api/cloud/dismiss":
+                    return self._send(200, gallery.cloud_dismiss_prompt(
+                        body.get("days", 7)))
                 if parsed.path == "/api/jobs":
                     return self._send(200, gallery.start_job(
                         body.get("kind", ""), body.get("options", {})))
@@ -1918,7 +2113,9 @@ def load_settings(db_path):
         data={}
     return {"allow_extension_control":
             bool(data.get("allow_extension_control")),
-            "engines_enabled": data.get("engines_enabled") or {}}
+            "engines_enabled": data.get("engines_enabled") or {},
+            "cloud_prompt_snoozed_until":
+                data.get("cloud_prompt_snoozed_until") or 0}
 
 def save_settings(db_path, settings):
     p=_settings_path(db_path); p.parent.mkdir(parents=True,exist_ok=True)

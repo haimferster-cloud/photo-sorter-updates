@@ -531,6 +531,204 @@ $("#theme-btn").onclick = () =>
 setTheme(localStorage.getItem("photo-sorter-theme") || "dark");
 $("#menu-btn").onclick = () => $("#sidebar").classList.toggle("open");
 
+/* ------------------------------------------------- cloud accounts 2.0.0 */
+let cloudState = null;
+const CLOUD_SCAN_PROVIDER = {cloud_drive: "google-drive",
+  cloud_onedrive: "onedrive", cloud_dropbox: "dropbox"};
+async function fetchCloudAccounts() {
+  cloudState = await api("/api/cloud/accounts");
+  const badge = $("#cloud-badge");
+  const n = (cloudState.attention || []).length;
+  badge.hidden = !n;
+  badge.textContent = n ? String(n) : "";
+  return cloudState;
+}
+function cloudProvider(id) {
+  return (cloudState?.providers || []).find((p) => p.id === id);
+}
+async function openCloudAccounts(focusId = "") {
+  $("#scan-dialog").hidden = true;
+  $("#approve-dialog").hidden = true;
+  $("#cloud-dialog").hidden = false;
+  $("#cloud-providers").textContent = "טוען חשבונות…";
+  try {
+    await fetchCloudAccounts();
+    renderCloudAccounts(focusId);
+  } catch (e) {
+    $("#cloud-providers").textContent = e.message;
+    toast(e.message, "error");
+  }
+}
+function renderCloudAccounts(focusId = "") {
+  const wrap = $("#cloud-providers");
+  wrap.innerHTML = "";
+  const attention = cloudState.attention || [];
+  const box = $("#cloud-attention");
+  box.hidden = !attention.length;
+  if (attention.length) {
+    const names = attention.map((id) =>
+      cloudProvider(id)?.name || id).join(", ");
+    box.textContent = `⚠️ זוהה ענן שעדיין לא מחובר לגלריה: ${names}. ` +
+      "חבר אותו כאן כדי שהגלריה תראה את התמונות שם ותדע לאן מחיקה " +
+      "מתפשטת. החיבור עצמו לא מוריד שום תמונה למחשב.";
+  }
+  for (const prov of cloudState.providers || []) {
+    const card = document.createElement("section");
+    card.className = "cloud-provider" +
+      (prov.needs_attention ? " attention" : "") +
+      (prov.id === focusId ? " focus" : "");
+    card.id = `cloud-${prov.id}`;
+    const status = prov.connected ? ["ok", "● מחובר"] :
+      prov.manual ? ["manual", "ידני · אין API חיצוני"] :
+      ["off", "○ לא מחובר"];
+    const steps = (prov.setup_steps || []).map(
+      (step) => `<li>${esc(step)}</li>`).join("");
+    card.innerHTML =
+      `<div class="cloud-head"><span class="cloud-icon">${esc(prov.icon)}</span>` +
+      `<h3>${esc(prov.name)}</h3>` +
+      `<span class="cloud-pill ${status[0]}">${status[1]}</span></div>` +
+      `<p class="cloud-desc">${esc(prov.description)}</p>` +
+      (prov.detected_evidence
+        ? `<div class="cloud-evidence">🔎 ${esc(prov.detected_evidence)}</div>` : "") +
+      (prov.connected && (prov.account_name || prov.account_email)
+        ? `<div class="cloud-account">👤 ${esc(prov.account_name || "")}` +
+          `${prov.account_email ? ` · <span dir="ltr">${esc(prov.account_email)}</span>` : ""}</div>` : "") +
+      `<div class="cloud-perms">` +
+      `<p class="cloud-perm">${prov.can_read ? "✅" : "🚫"} ${esc(prov.read_label)}</p>` +
+      `<p class="cloud-perm">${prov.can_delete ? "🗑️" : "🚫"} ${esc(prov.delete_label)}</p></div>` +
+      (steps ? `<ol class="cloud-steps">${steps}</ol>` : "");
+    const actions = document.createElement("div");
+    actions.className = "cloud-actions";
+    const addBtn = (text, cls, fn) => {
+      const b = document.createElement("button");
+      b.className = cls; b.textContent = text; b.onclick = fn;
+      actions.appendChild(b); return b;
+    };
+    if (prov.setup_url) {
+      addBtn("↗ פתח את דף ההגדרה הרשמי", "soft-btn",
+        () => window.open(prov.setup_url, "_blank", "noopener"));
+    }
+    if (prov.service && !prov.configured) {
+      const setup = document.createElement("div");
+      setup.className = "cloud-setup";
+      setup.innerHTML =
+        `<label>Client ID / App key` +
+        `<input dir="ltr" autocomplete="off" data-cloud-client ` +
+        `placeholder="Client ID"></label>` +
+        (prov.needs_secret
+          ? `<label>Client secret / App secret` +
+            `<input dir="ltr" type="password" autocomplete="off" ` +
+            `data-cloud-secret placeholder="••••••••"></label>` : "");
+      card.appendChild(setup);
+      addBtn("💾 שמור הגדרה במחשב", "soft-btn", async () => {
+        const client = setup.querySelector("[data-cloud-client]").value.trim();
+        const secret = setup.querySelector("[data-cloud-secret]")?.value || "";
+        if (!client) return toast("הדבק Client ID קודם", "error");
+        try {
+          cloudState = await api("/api/cloud/config", {method: "POST",
+            body: JSON.stringify({service: prov.service,
+              client_id: client, client_secret: secret,
+              confirm: true})});
+          toast("ההגדרה נשמרה במחשב הזה בלבד. עכשיו לחץ חבר.");
+          renderCloudAccounts(prov.id);
+        } catch (e) { toast(e.message, "error"); }
+      });
+    }
+    if (prov.service) {
+      addBtn(prov.connected ? "🔁 חבר מחדש בדפדפן" : "🔐 חבר חשבון בדפדפן",
+        "primary-btn", async () => {
+          if (!prov.configured) {
+            toast("קודם השלם את ההגדרה החד-פעמית בכרטיס הזה, " +
+                  "שמור, ואז חבר", "error");
+            card.querySelector("[data-cloud-client]")?.focus();
+            return;
+          }
+          const answer = await askConfirm({
+            title: `🔐 לחבר את ${prov.name}?`,
+            text: "ייפתח דפדפן לאישור מול השירות עצמו. הגלריה לא " +
+                  "מקבלת את הסיסמה שלך, והחיבור לא מוריד שום " +
+                  "תמונה למחשב.",
+            okText: "כן, פתח דפדפן לחיבור"});
+          if (!answer) return;
+          try {
+            const r = await api("/api/cloud/connect", {method: "POST",
+              body: JSON.stringify({service: prov.service,
+                                    confirm: true})});
+            if (r.error) return toast(r.error, "error");
+            $("#cloud-dialog").hidden = true;
+            renderJob(r.job); pollJob(r.job.id);
+          } catch (e) { toast(e.message, "error"); }
+        });
+      if (prov.connected) {
+        addBtn("🔎 אתר תמונות בענן (בלי להוריד)", "soft-btn",
+          () => startScan({ "google-drive": "cloud_drive",
+            onedrive: "cloud_onedrive",
+            dropbox: "cloud_dropbox"}[prov.id] || "all"));
+        addBtn("נתק חשבון", "soft-btn danger-text", async () => {
+          const answer = await askConfirm({
+            title: `לנתק את ${prov.name}?`,
+            text: "הניתוק מוחק רק את טוקן החיבור מהמחשב הזה. " +
+                  "שום תמונה בענן לא נמחקת ולא משתנה.",
+            okText: "כן, נתק"});
+          if (!answer) return;
+          try {
+            cloudState = await api("/api/cloud/disconnect",
+              {method: "POST", body: JSON.stringify({
+                service: prov.service, confirm: true})});
+            toast(`נותק: ${prov.name}. תמונות הענן לא נגעו.`);
+            renderCloudAccounts(prov.id);
+          } catch (e) { toast(e.message, "error"); }
+        });
+      }
+    }
+    if (prov.id === "google-photos") {
+      addBtn("🌈 ייבא Google Photos דרך Takeout", "soft-btn", () => {
+        $("#cloud-dialog").hidden = true;
+        $("#scan-dialog").hidden = false;
+        toast("בחר Takeout והדבק נתיב ל-ZIP/תיקייה");
+      });
+    }
+    if (prov.manual && prov.id !== "google-photos") {
+      addBtn("📱 סרוק את הטלפון ב-ADB", "soft-btn",
+        () => startScan("phone"));
+    }
+    card.appendChild(actions);
+    wrap.appendChild(card);
+  }
+  const adb = cloudState.adb || {};
+  $("#cloud-adb").textContent = adb.found
+    ? `📱 ADB קיים במחשב: ${adb.path} (${adb.source}) — ` +
+      "הגלריה משתמשת בקיים ולא מורידה platform-tools."
+    : "📱 לא נמצא ADB בכל המחשב (נבדקו PATH, רישום Windows, " +
+      "תיקיות SDK ותיקיות המשתמש). הורדה תוצע רק באישורך.";
+  if (focusId) {
+    document.getElementById(`cloud-${focusId}`)?.scrollIntoView(
+      {block: "center", behavior: "smooth"});
+  }
+}
+$("#cloud-accounts-btn").onclick = () => openCloudAccounts();
+$("#scan-cloud-accounts-btn").onclick = () => openCloudAccounts();
+$("#cloud-snooze").onclick = async () => {
+  try {
+    await api("/api/cloud/dismiss", {method: "POST",
+      body: JSON.stringify({days: 7})});
+    $("#cloud-dialog").hidden = true;
+    toast("בסדר, חיים המלך — לא אקפיץ את מסך החשבונות שבוע. " +
+          "הכפתור ☁️ בצד תמיד שם.");
+  } catch (e) { toast(e.message, "error"); }
+};
+/* Haim's explicit rule: when a cloud source is detected but not
+   connected, the real accounts interface pops up by itself. */
+async function checkCloudAccounts(autoPopup = false) {
+  try {
+    await fetchCloudAccounts();
+    if (autoPopup && cloudState.prompt) {
+      renderCloudAccounts((cloudState.attention || [])[0] || "");
+      $("#cloud-dialog").hidden = false;
+    }
+  } catch (e) { /* badge only; never block the gallery */ }
+}
+
 /* ---------------------------------------------------------- scan jobs */
 $("#scan-btn").onclick = () => { $("#scan-dialog").hidden = false; };
 $("#discover-all-btn").onclick = () => startScan("all");
@@ -545,6 +743,16 @@ $$("[data-close]").forEach((el) => {
 
 let jobTimer = null;
 async function startScan(kind) {
+  const providerId = CLOUD_SCAN_PROVIDER[kind];
+  if (providerId) {
+    try { await fetchCloudAccounts(); } catch (e) { /* try scan anyway */ }
+    const prov = cloudProvider(providerId);
+    if (prov && !prov.connected) {
+      toast(`${prov.name} עדיין לא מחובר — פותח חיבור חשבונות`, "error");
+      openCloudAccounts(providerId);
+      return;
+    }
+  }
   const path = $("#scan-path").value.trim();
   if ((kind === "scan_folder" || kind === "takeout") && !path) {
     toast("כתוב נתיב לתיקייה / Takeout קודם", "error");
@@ -570,8 +778,9 @@ async function startScan(kind) {
     });
     if (r.error) return toast(r.error, "error");
     $("#scan-dialog").hidden = true;
-  $("#approve-dialog").hidden = true;
-  $("#faces-dialog").hidden = true;
+    $("#approve-dialog").hidden = true;
+    $("#faces-dialog").hidden = true;
+    $("#cloud-dialog").hidden = true;
     renderJob(r.job);
     pollJob(r.job.id);
   } catch (e) { toast(e.message, "error"); }
@@ -657,6 +866,9 @@ function pollJob(id) {
         toast(job.result || job.progress,
               job.status === "done" ? "success" : "error");
         load();
+        if (job.kind?.startsWith("cloud_auth_") ||
+            job.kind === "adb-install")
+          checkCloudAccounts(false);
         if (job.kind === "discover" && job.status === "done")
           showApproval();
       }
@@ -687,6 +899,10 @@ $("#sources-btn").onclick = async () => {
   try {
     const r = await api("/api/sources");
     const lines = [
+      r.adb_path
+        ? `📱 ADB קיים במחשב: ${r.adb_path} (${r.adb_source}) — לא הורד כלום`
+        : "📱 לא נמצא ADB בכל המחשב (PATH, רישום, SDK, תיקיות משתמש)",
+      "",
       ...r.report.local_folders.map((f) => `• ${f.label}: ${f.path}`),
       ...(r.report.phone_apps.length
         ? ["", "אפליקציות גיבוי בטלפון:",
@@ -715,6 +931,8 @@ function resetUiState() {
   $("#scan-dialog").hidden = true;
   $("#approve-dialog").hidden = true;
   $("#faces-dialog").hidden = true;
+  $("#engines-dialog").hidden = true;
+  $("#cloud-dialog").hidden = true;
   $("#job-panel").hidden = true;
   $("#lightbox").hidden = true;
   state.lbIndex = -1;
@@ -761,8 +979,16 @@ async function showApproval() {
       if (u.action === "install_adb") {
         const btn = document.createElement("button");
         btn.className = "primary-btn adb-install-btn";
-        btn.textContent = "📱 התקן ADB בלחיצה אחת";
+        btn.textContent = "📱 לא נמצא ADB במחשב — התקן בלחיצה אחת";
         btn.onclick = () => installAdb(btn);
+        div.appendChild(document.createElement("br"));
+        div.appendChild(btn);
+      }
+      if (u.action === "connect_cloud") {
+        const btn = document.createElement("button");
+        btn.className = "primary-btn adb-install-btn";
+        btn.textContent = "☁️ חבר חשבון ענן";
+        btn.onclick = () => openCloudAccounts(u.provider || "");
         div.appendChild(document.createElement("br"));
         div.appendChild(btn);
       }
@@ -778,7 +1004,7 @@ async function showApproval() {
 async function installAdb(btn) {
   const answer = await askConfirm({
     title: "📱 להתקין ADB?",
-    text: "יורד platform-tools רשמי של Google (כולל ADB) לתיקיית הגלריה במחשב. שום תמונה לא נשלחת לשום מקום. אחר כך חבר טלפון ב-USB והפעל USB debugging.",
+    text: "חיפשתי ADB בכל המחשב (PATH, רישום Windows, תיקיות SDK ותיקיות המשתמש) ולא נמצא. רק אז, ובאישורך, יורד platform-tools רשמי של Google לתיקיית הגלריה. שום תמונה לא נשלחת לשום מקום. אחר כך חבר טלפון ב-USB והפעל USB debugging.",
     okText: "כן, התקן ADB",
   });
   if (!answer) return;
@@ -1111,6 +1337,7 @@ showVersion();
 resetUiState();
 restoreAfterRestart().then((done) => { if (!done) load(); });
 resumeActiveJob();
+checkCloudAccounts(true);
 
 /* ---------------------------------- extension control setting */
 async function initExtensionSetting() {

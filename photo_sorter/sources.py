@@ -57,59 +57,313 @@ def adb_install_dir() -> Path:
     return Path.home() / ".photo_sorter" / "platform-tools"
 
 
-def find_adb(adb="adb"):
-    """Locate adb without assuming PATH. Returns path or None.
+# 2.0.0: never download platform-tools when ADB already exists
+# somewhere on this computer. Search order: explicit override,
+# remembered path, fresh PATH (incl. registry PATH on Windows —
+# a hidden-launched gallery may inherit a stale PATH), SDK env
+# vars, registry install locations, known SDK/Studio locations,
+# then a bounded walk of user folders and drive roots looking for
+# platform-tools / android-sdk folders. Directory names only;
+# synced cloud folders are never walked (that could download).
+_ADB_CACHE = {"path": None, "source": "", "checked_at": 0.0,
+              "searched": []}
+_ADB_SKIP_DIRS = {
+    "node_modules", ".git", ".cache", "cache", "__pycache__",
+    "appdata", "$recycle.bin", "system volume information",
+    "windows", "program files", "program files (x86)", "programdata",
+    "onedrive", "dropbox", "icloudrive", "google drive", "my drive",
+    ".photo_sorter", "thumbs", "cloud_mirror", "phone_mirror",
+}
+_ADB_HINT_DIRS = ("platform-tools", "android-sdk", "android_sdk",
+                  "sdk", "android", "adb", "android-tools")
 
-    PHOTO_SORTER_ADB, when set, is authoritative (tests / power users).
-    Searches our one-click install, PATH, and common Android SDK spots.
-    Metadata only; never downloads anything."""
+
+def _adb_exe_name():
+    return "adb.exe" if sys.platform.startswith("win") else "adb"
+
+
+def _adb_ok(path):
+    try:
+        return bool(path) and Path(path).is_file()
+    except OSError:
+        return False
+
+
+def _adb_remembered():
+    try:
+        import json as _json
+        data = _json.loads(
+            (Path.home() / ".photo_sorter" / "adb-path.json")
+            .read_text(encoding="utf-8"))
+        return data.get("path", ""), data.get("source", "")
+    except Exception:
+        return "", ""
+
+
+def _adb_remember(path, source):
+    try:
+        import json as _json
+        folder = Path.home() / ".photo_sorter"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "adb-path.json").write_text(
+            _json.dumps({"path": str(path), "source": source},
+                        ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _windows_registry_values():
+    """(path_entries, install_roots) from the registry, Windows only.
+    Metadata only; silently empty elsewhere."""
+    entries, roots = [], []
+    if not sys.platform.startswith("win"):
+        return entries, roots
+    try:
+        import winreg
+    except Exception:
+        return entries, roots
+
+    def read(hive, key, name):
+        try:
+            with winreg.OpenKey(hive, key) as k:
+                value, _ = winreg.QueryValueEx(k, name)
+                return str(value or "")
+        except OSError:
+            return ""
+
+    for hive, key in (
+            (winreg.HKEY_CURRENT_USER, r"Environment"),
+            (winreg.HKEY_LOCAL_MACHINE,
+             r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")):
+        entries += [e for e in read(hive, key, "Path").split(";") if e]
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for key in (r"SOFTWARE\Android Studio",
+                    r"SOFTWARE\Google\Android Studio",
+                    r"SOFTWARE\WOW6432Node\Android Studio"):
+            for name in ("Path", "InstallPath", "SdkPath"):
+                value = read(hive, key, name)
+                if value:
+                    roots.append(value)
+        # Uninstall entries: Android Studio / platform-tools installs
+        for base in (r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                     r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"):
+            try:
+                with winreg.OpenKey(hive, base) as k:
+                    count = winreg.QueryInfoKey(k)[0]
+                    for i in range(min(count, 400)):
+                        try:
+                            sub = winreg.EnumKey(k, i)
+                        except OSError:
+                            break
+                        label = read(hive, base + "\\" + sub,
+                                     "DisplayName").lower()
+                        if "android" in label or "platform-tools" in label:
+                            loc = read(hive, base + "\\" + sub,
+                                       "InstallLocation")
+                            if loc:
+                                roots.append(loc)
+            except OSError:
+                continue
+    return entries, roots
+
+
+def _adb_candidates():
+    """(path, source_label) quick candidates, best first."""
+    exe = _adb_exe_name()
+    home = Path.home()
+    out = []
+
+    def add(path, source):
+        if path:
+            out.append((Path(path), source))
+
+    remembered, remembered_src = _adb_remembered()
+    add(remembered, remembered_src or "נמצא קודם ונשמר")
+    found = shutil.which("adb") or shutil.which(exe)
+    add(found, "PATH של המערכת")
+    reg_entries, reg_roots = _windows_registry_values()
+    for entry in reg_entries:
+        add(Path(os.path.expandvars(entry)) / exe,
+            "PATH מהרישום של Windows")
+    for var in ("ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_SDK_HOME"):
+        base = os.environ.get(var)
+        if base:
+            add(Path(base) / "platform-tools" / exe, f"משתנה {var}")
+            add(Path(base) / exe, f"משתנה {var}")
+    for root in reg_roots:
+        root = Path(os.path.expandvars(root))
+        add(root / "platform-tools" / exe, "רישום Windows (התקנת Android)")
+        add(root / "sdk" / "platform-tools" / exe,
+            "רישום Windows (התקנת Android)")
+        add(root / exe, "רישום Windows (התקנת Android)")
+    add(adb_install_dir() / exe, "התקנת הגלריה")
+    bases = [os.environ.get(v) for v in
+             ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)",
+              "ProgramData", "APPDATA")]
+    for base in bases:
+        if not base:
+            continue
+        b = Path(base)
+        for rel in ("Android/Sdk/platform-tools", "Android/android-sdk/platform-tools",
+                    "Android/platform-tools", "Google/Android/platform-tools",
+                    "scoop/apps/adb/current", "scoop/apps/android-clt/current/platform-tools",
+                    "chocolatey/lib/adb/tools/platform-tools",
+                    "Microsoft/WinGet/Packages"):
+            add(b / rel / exe, "תיקיית SDK מוכרת במחשב")
+    for rel in ("Android/Sdk/platform-tools", "AppData/Local/Android/Sdk/platform-tools",
+                "Library/Android/sdk/platform-tools", "android-sdk/platform-tools",
+                "Android/platform-tools", "platform-tools", "sdk/platform-tools",
+                "scoop/apps/adb/current", ".local/share/android-sdk/platform-tools"):
+        add(home / rel / exe, "תיקיית משתמש")
+    return out
+
+
+def _adb_deep_search(deadline_sec=25):
+    """Bounded walk for an existing adb: user folders + drive
+    roots, hint-named folders first. Names/metadata only, synced
+    folders skipped, time-boxed so a scan never hangs on it."""
+    import time as _time
+    exe = _adb_exe_name()
+    home = Path.home()
+    roots = [home]
+    if sys.platform.startswith("win"):
+        for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+            drive = Path(f"{letter}:/")
+            try:
+                if drive.exists():
+                    roots.append(drive)
+            except OSError:
+                continue
+    else:
+        roots += [Path("/opt"), Path("/usr/local"), Path("/usr/lib")]
+    deadline = _time.time() + deadline_sec
+    seen = set()
+    for root in roots:
+        if _time.time() > deadline:
+            break
+        # Breadth-first, shallow first, hint folders jump the queue.
+        queue = [(root, 0)]
+        while queue and _time.time() <= deadline:
+            folder, depth = queue.pop(0)
+            key = str(folder).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                with os.scandir(folder) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            subdirs = []
+            for entry in entries:
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        if entry.name.lower() == exe.lower():
+                            return entry.path, f"נמצא בחיפוש במחשב: {folder}"
+                    elif entry.is_dir(follow_symlinks=False):
+                        name = entry.name.lower()
+                        if name in _ADB_SKIP_DIRS or name.startswith("."):
+                            if name not in (".android",):
+                                continue
+                        subdirs.append((Path(entry.path), depth + 1,
+                                        any(h in name
+                                            for h in _ADB_HINT_DIRS)))
+                except OSError:
+                    continue
+            max_depth = 7 if folder == home or depth < 2 else 5
+            hints = [d for d in subdirs if d[2] and d[1] <= max_depth]
+            rest = [d for d in subdirs if not d[2] and d[1] <= max_depth]
+            # User folders: only descend into plausible trees when
+            # deep, to keep the whole search fast and metadata-only.
+            if depth >= 3:
+                rest = [d for d in rest
+                        if any(h in d[0].name.lower()
+                               for h in _ADB_HINT_DIRS + ("work", "tools",
+                                                          "dev", "code"))]
+            queue = [(d[0], d[1]) for d in hints] + queue + \
+                    [(d[0], d[1]) for d in rest]
+    return None, ""
+
+
+def adb_status(force_search=False):
+    """Where ADB already is on this computer (or that it truly is
+    not). Cached; force_search re-runs the deep walk."""
+    import time as _time
+    now = _time.time()
+    if (not force_search and _ADB_CACHE["path"]
+            and _adb_ok(_ADB_CACHE["path"])):
+        return {"found": True, "path": _ADB_CACHE["path"],
+                "source": _ADB_CACHE["source"],
+                "searched": _ADB_CACHE["searched"]}
+    if (not force_search and not _ADB_CACHE["path"]
+            and now - _ADB_CACHE["checked_at"] < 600
+            and _ADB_CACHE["checked_at"]):
+        return {"found": False, "path": "", "source": "",
+                "searched": _ADB_CACHE["searched"]}
+    searched = ["PATH", "רישום Windows", "משתני SDK",
+                "תיקיות SDK/משתמש מוכרות"]
+    for path, source in _adb_candidates():
+        if _adb_ok(path):
+            _ADB_CACHE.update(path=str(path), source=source,
+                              checked_at=now, searched=searched)
+            _adb_remember(path, source)
+            return {"found": True, "path": str(path),
+                    "source": source, "searched": searched}
+    searched.append("חיפוש בתיקיות המשתמש ובכוננים")
+    found, source = _adb_deep_search()
+    if found:
+        _ADB_CACHE.update(path=found, source=source,
+                          checked_at=now, searched=searched)
+        _adb_remember(found, source)
+        return {"found": True, "path": found, "source": source,
+                "searched": searched}
+    _ADB_CACHE.update(path=None, source="", checked_at=now,
+                      searched=searched)
+    return {"found": False, "path": "", "source": "",
+            "searched": searched}
+
+
+def find_adb(adb="adb"):
+    """Locate an existing adb anywhere on this computer.
+
+    PHOTO_SORTER_ADB, when set, is authoritative (tests / power
+    users). Otherwise: remembered path, PATH (incl. registry
+    PATH), SDK env vars, registry install locations, known SDK
+    folders, then a bounded deep walk. Metadata only; this never
+    downloads anything. Returns path or None."""
     if adb and adb != "adb":
         return adb if Path(adb).exists() or shutil.which(adb) else None
     override = os.environ.get("PHOTO_SORTER_ADB")
-    exe = "adb.exe" if sys.platform.startswith("win") else "adb"
+    exe = _adb_exe_name()
     if override:
         p = Path(override).expanduser()
         if p.is_dir():
             p = p / exe
         return str(p) if p.exists() else None
-    cands = [adb_install_dir() / exe]
-    found = shutil.which("adb")
-    if found:
-        cands.append(Path(found))
-    home = Path.home()
-    for base in (os.environ.get("LOCALAPPDATA"), os.environ.get("ProgramFiles"),
-                 os.environ.get("ProgramFiles(x86)")):
-        if base:
-            cands += [Path(base) / "Android/Sdk/platform-tools" / exe,
-                      Path(base) / "Android/android-sdk/platform-tools" / exe]
-    cands += [home / "Android/Sdk/platform-tools" / exe,
-              home / "AppData/Local/Android/Sdk/platform-tools" / exe,
-              home / "Library/Android/sdk/platform-tools" / exe]
-    for c in cands:
-        try:
-            if c.exists():
-                return str(c)
-        except OSError:
-            continue
-    return None
+    status = adb_status()
+    return status["path"] or None
 
 
-ADB_MISSING_HE = ("ADB לא מותקן במחשב, אז הטלפון דולג בסריקה הזו. "
-                  "שאר המקורות ממשיכים כרגיל. אפשר להתקין ADB "
-                  "(platform-tools של Google) בלחיצה אחת מהגלריה, "
-                  "ואז לחבר את הטלפון ב-USB עם USB debugging.")
+ADB_MISSING_HE = ("לא נמצא ADB בכל המחשב (נבדקו PATH, רישום "
+                  "Windows, תיקיות SDK ותיקיות המשתמש), אז הטלפון "
+                  "דולג בסריקה הזו. שאר המקורות ממשיכים כרגיל. "
+                  "אפשר להתקין ADB (platform-tools של Google) "
+                  "בלחיצה אחת מהגלריה — רק באישורך — ואז לחבר "
+                  "את הטלפון ב-USB עם USB debugging.")
 
 
 def install_platform_tools(log=print):
-    """One-click official Google platform-tools install (user-approved
-    only; caller enforces confirm). Extracts to ~/.photo_sorter/
-    platform-tools. Returns adb path. Raises ValueError in Hebrew."""
+    """Download official platform-tools ONLY if no ADB exists
+    anywhere on this computer (user-approved; caller enforces
+    confirm). An existing ADB is used as-is, nothing downloaded."""
+    status = adb_status(force_search=True)
+    if status["found"]:
+        log(f"נמצא ADB קיים במחשב: {status['path']} "
+            f"({status['source']}) — לא מוריד כלום, משתמש בקיים.")
+        return status["path"]
     import io
     import urllib.request
     import zipfile
-    existing = find_adb()
-    if existing:
-        return existing
     if sys.platform.startswith("win"):
         name = "platform-tools-latest-windows.zip"
     elif sys.platform == "darwin":
@@ -117,7 +371,7 @@ def install_platform_tools(log=print):
     else:
         name = "platform-tools-latest-linux.zip"
     url = f"https://dl.google.com/android/repository/{name}"
-    log(f"מוריד platform-tools רשמי מ-Google: {url}")
+    log(f"לא נמצא ADB במחשב. מוריד platform-tools רשמי מ-Google: {url}")
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "photo-sorter"})
         with urllib.request.urlopen(req, timeout=300) as r:
@@ -137,6 +391,7 @@ def install_platform_tools(log=print):
         raise
     except Exception as e:
         raise ValueError(f"חילוץ ADB נכשל: {e}")
+    _ADB_CACHE.update(path=None, checked_at=0.0)
     adb = find_adb()
     if not adb:
         raise ValueError("ADB הורד אבל adb לא נמצא אחרי החילוץ")

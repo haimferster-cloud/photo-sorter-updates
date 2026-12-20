@@ -175,12 +175,19 @@ def main(argv=None):
     p.add_argument("--no-scan", action="store_true", help="רק משוך, בלי לתייג")
     _add_model_args(p)
 
-    p = sub.add_parser("cloud-auth", help="חבר חשבון Google / Microsoft בדפדפן")
-    p.add_argument("service", choices=["google", "microsoft"])
+    p = sub.add_parser("cloud-auth", help="חבר חשבון ענן בדפדפן")
+    p.add_argument("service",
+                   choices=["google", "microsoft", "dropbox"])
+    sub.add_parser("cloud-accounts",
+                   help="מסך חשבונות ענן: סטטוס, חשבון, הרשאות")
+    p = sub.add_parser("cloud-disconnect", help="נתק חשבון ענן מקומית")
+    p.add_argument("service",
+                   choices=["google", "microsoft", "dropbox"])
 
     p = sub.add_parser("cloud-scan",
-                       help="סרוק Google Drive / OneDrive / Google Photos (מוגבל)")
-    p.add_argument("service", choices=["drive", "onedrive", "photos"])
+                       help="סרוק Drive / OneDrive / Dropbox / Photos (מוגבל)")
+    p.add_argument("service",
+                   choices=["drive", "onedrive", "dropbox", "photos"])
     p.add_argument("--limit", type=int, default=0)
     _add_model_args(p)
 
@@ -236,7 +243,8 @@ def main(argv=None):
                             "(מטא-דאטה בלבד, בלי סריקה עמוקה)")
     p.add_argument("--scope", default="all",
                    choices=["all", "scan_pc", "phone", "cloud_drive",
-                            "cloud_onedrive", "scan_folder", "takeout"])
+                            "cloud_onedrive", "cloud_dropbox",
+                            "scan_folder", "takeout"])
     p.add_argument("--folder", default="", help="תיקייה/Takeout אם נבחר")
     p.add_argument("--user-only", action="store_true")
     p.add_argument("--videos", action="store_true")
@@ -253,7 +261,7 @@ def main(argv=None):
                    help="מקורות לאישור, למשל pc onedrive")
     p.add_argument("--yes", action="store_true", help="אישור מפורש")
     p.add_argument("--cloud", nargs="*", default=[],
-                   help="אישור נפרד למקור ענן (google-drive/onedrive): "
+                   help="אישור נפרד למקור ענן (google-drive/onedrive/dropbox): "
                         "הסריקה העמוקה תוריד חדשות/שונות דרך ה-API")
     _add_model_args(p)
     p.add_argument("--faces", action="store_true", default=True)
@@ -376,6 +384,13 @@ def main(argv=None):
         return 0
 
     if args.cmd == "adb-list":
+        from .sources import adb_status
+        adb = adb_status()
+        if adb["found"]:
+            print(f"ADB קיים במחשב: {adb['path']} ({adb['source']})")
+        else:
+            print("לא נמצא ADB בכל המחשב (נבדקו: "
+                  + ", ".join(adb["searched"]) + ")")
         devices, err = adb_devices()
         print(err or ("טלפונים: " + ", ".join(devices) if devices else "לא נמצא טלפון ב-ADB"))
         return 0
@@ -570,15 +585,34 @@ def main(argv=None):
             print(f"באינדקס: {index.count()} תמונות מכל המקורות")
         return 0
 
+    if args.cmd == "cloud-accounts":
+        from . import cloud
+        for prov in cloud.accounts_state()["providers"]:
+            status = ("מחובר" if prov["connected"] else
+                      "ידני / אין API" if prov["manual"] else "לא מחובר")
+            who = prov["account_email"] or prov["account_name"]
+            print(f"{prov['icon']} {prov['name']}: {status}"
+                  + (f" · {who}" if who else "")
+                  + f"\n   {prov['read_label']}")
+            print(f"   {prov['delete_label']}")
+        return 0
+
+    if args.cmd == "cloud-disconnect":
+        from . import cloud
+        cloud.disconnect(args.service)
+        print(f"נותק מקומית: {args.service}. תמונות הענן לא נגעו.")
+        return 0
+
     if args.cmd == "cloud-auth":
         from . import cloud
         try:
-            if args.service == "google":
-                cloud.google_auth()
-            else:
-                cloud.microsoft_auth()
-            print(f"מחובר ל-{args.service}. עכשיו: cloud-scan "
-                  + ("drive" if args.service == "google" else "onedrive"))
+            account = cloud.connect(args.service)
+            who = account.get("email") or account.get("name") or ""
+            nxt = {"google": "drive", "microsoft": "onedrive",
+                   "dropbox": "dropbox"}[args.service]
+            print(f"מחובר ל-{args.service}"
+                  + (f" ({who})" if who else "")
+                  + f". החיבור לא הוריד תמונות. עכשיו: cloud-scan {nxt}")
         except Exception as e:
             print(e)
             return 1
@@ -598,6 +632,10 @@ def main(argv=None):
                 paths, id_map = cloud.drive_mirror(
                     limit=args.limit, stats_out=mirror_stats)
                 source = "google-drive"
+            elif args.service == "dropbox":
+                paths, id_map = cloud.dropbox_mirror(
+                    limit=args.limit, stats_out=mirror_stats)
+                source = "dropbox"
             else:
                 paths, id_map = cloud.onedrive_mirror(
                     limit=args.limit, stats_out=mirror_stats)
@@ -712,6 +750,8 @@ def main(argv=None):
                                          permanent=args.permanent))
             elif p.effective_source() == "onedrive" and p.cloud_id:
                 print(cloud.onedrive_delete(p.cloud_id, approved=True))
+            elif p.effective_source() == "dropbox" and p.cloud_id:
+                print(cloud.dropbox_delete(p.cloud_id, approved=True))
             elif p.synced_source():
                 print(f"{p.effective_source()}: עותק בתיקייה מסונכרנת — "
                       f"מחיקת הקובץ המקומי תתפשט לענן: {p.path}")

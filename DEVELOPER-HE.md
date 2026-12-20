@@ -409,3 +409,45 @@ placeholder ב-`stat`. שום קובץ ענן לא נפתח לצורך סיוו�
 - ספירה: `state.missing_count/count_explanation`; אישור מחזיר
   `missing_names/missing_explanation`. `approve_plan` מסמן
   נעלמות רק למקורות שפורטו באיתור — מקור שדולג לא מוריד ספירה.
+
+
+## 2.0.0 — מסך חיבור חשבונות ענן + ADB קיים קודם
+
+- `cloud.py`: קטלוג `PROVIDERS` (google-drive, google-photos,
+  onedrive, dropbox, icloud, samsung) עם שם/תיאור/הרשאות/
+  שלבי הגדרה בעברית; `accounts_state(detected)` קורא רק
+  קבצים מקומיים (`cloud.json`/`cloud_tokens.json`, בלי רשת
+  ובלי הורדת תמונות) ומחזיר configured/connected, חשבון
+  מהמטמון, `has_secret` בוליאני בלבד (הסוד לעולם לא יוצא
+  ל-API), `needs_attention`. `save_config`/`disconnect`
+  מקומיים בלבד; ניתוק מוחק טוקן בלבד. OAuth loopback עם
+  `state`, שגיאת ספק, timeout 600 שניות. אחרי חיבור נשמר
+  שם/מייל חשבון (Drive about / Graph me / Dropbox
+  get_current_account). Dropbox מלא: list רקורסיבי
+  מטא-דאטה, download, delete_v2 לפח באישור, mirror עם
+  אותו חוזה stats כמו Drive/OneDrive.
+- אין מפתחות OAuth מובנים בקוד/במאגר הציבורי: המשתמש יוצר
+  אפליקציית OAuth משלו פעם אחת (שלבים+קישור בכרטיס),
+  מדביק Client ID/secret במסך, נשמר רק מקומית עם 0600.
+- `webapp.py`: `GET /api/cloud/accounts`,
+  `POST /api/cloud/config|connect|disconnect` (כולם עם
+  `confirm` מפורש) ו-`/api/cloud/dismiss` (דחיית הקפצה,
+  נשמר ב-settings בלי למחוק הגדרות אחרות). זיהוי מקור ענן:
+  ספירות מקור באינדקס + תיקיות מסונכרנות פעילות +
+  unavailable מהתוכנית האחרונה; `prompt=true` כשהקפצה
+  נדרשת ולא נדחתה. Dropbox נכנס לאיתור/אישור נפרד/סריקה
+  עמוקה/מחיקה מכל המקורות כמו Drive/OneDrive.
+- UI: כפתור ☁️ גדול בסרגל הצד עם תג, מודאל רחב עם כרטיס
+  לכל ספק, הקפצה אוטומטית בפתיחה רק כש-`prompt` (חריגה
+  יחידה לפתיחה נקייה, דרישת חיים), כפתור חבר גם במסך
+  אישור מקורות, וכרטיס סריקת ענן לא מחובר פותח את מסך
+  החשבונות במקום עבודה שנועדה להיכשל.
+- ADB (`sources.adb_status`): חיפוש בכל המחשב לפני הורדה —
+  נתיב נשמר (`~/.photo_sorter/adb-path.json`), PATH כולל
+  PATH מהרישום, `ANDROID_HOME`/`ANDROID_SDK_ROOT`, מיקומי
+  התקנה מהרישום, תיקיות SDK מוכרות, וחיפוש BFS מוגבל-זמן
+  (25 שניות) בתיקיות משתמש/כוננים עם עדיפות לתיקיות
+  `platform-tools`/`sdk`/`android`; תיקיות מסונכרנות
+  ומערכת מדולגות, שמות בלבד. `install_platform_tools`
+  מריץ חיפוש מלא קודם: נמצא = מחזיר קיים, לא מוריד כלום.
+  הממשק מציג נתיב+מקור של ADB קיים.

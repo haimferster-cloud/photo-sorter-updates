@@ -31,6 +31,7 @@
     <div class="side-section"><div class="side-heading">אנשים</div><div id="people-list" class="chip-cloud"></div>
       <button id="faces-btn" class="ghost-btn" title="אשכולות פנים מקומיים: תן שם פעם אחת, השאר יתויגו לבד">👥 אשכולות פנים ושמות</button>
       <button id="engines-btn" class="ghost-btn" title="פנים, גוף, חיות, אובייקטים, OCR, צניעות, איכות — הכול מקומי">🧠 מנועי תיוג מקומיים</button>
+      <button id="cloud-accounts-btn" class="cloud-accounts-btn" title="Google, OneDrive, Dropbox, iCloud, Samsung — חיבור, סטטוס, הרשאות, ניתוק">☁️ חיבור חשבונות ענן <span id="cloud-badge" class="cloud-badge" hidden></span></button>
       <div id="queue-line" class="stats-line"></div></div>
     <div class="side-section grow"><div class="side-heading">קטגוריות</div><div id="categories-list" class="chip-cloud"></div></div>
     <div class="side-foot">
@@ -156,6 +157,7 @@
       <button class="scan-card" data-scan="scan_folder"><span class="scan-emoji">📁</span><b>תיקייה</b><small>נתיב שתבחר למטה</small></button>
       <button class="scan-card" data-scan="cloud_drive"><span class="scan-emoji">☁️</span><b>Google Drive</b><small>דורש חיבור פעם אחת</small></button>
       <button class="scan-card" data-scan="cloud_onedrive"><span class="scan-emoji">☁️</span><b>OneDrive</b><small>דורש חיבור פעם אחת</small></button>
+      <button class="scan-card" data-scan="cloud_dropbox"><span class="scan-emoji">📦</span><b>Dropbox</b><small>דורש חיבור פעם אחת</small></button>
       <button class="scan-card" data-scan="takeout"><span class="scan-emoji">🌈</span><b>Google Photos</b><small>ייבוא Takeout (ZIP/תיקייה)</small></button>
     </div>
     <label class="field"><span>נתיב לתיקייה / Takeout (אם בחרת באלה)</span>
@@ -168,12 +170,32 @@
       <label><input type="checkbox" id="opt-videos"> כולל וידאו</label>
     </div>
     <div class="modal-links">
-      <button class="link-btn" data-scan="cloud_auth_google">חבר Google</button>
-      <button class="link-btn" data-scan="cloud_auth_microsoft">חבר Microsoft</button>
+      <button class="link-btn" id="scan-cloud-accounts-btn">☁️ חיבור חשבונות ענן</button>
       <button class="link-btn" id="sources-btn">איפה עוד יש עותקים?</button>
       <button class="link-btn" id="restore-btn">שחזר מהפח המקומי</button>
     </div>
     <p class="modal-sub">ההתקדמות תופיע למעלה בגלריה — אפשר לסגור חלון זה.</p>
+  </div>
+</div>
+
+<div id="cloud-dialog" class="modal" hidden>
+  <div class="modal-backdrop" data-close></div>
+  <div class="modal-card wide cloud-card">
+    <button class="icon-btn modal-x" data-close>✕</button>
+    <h2>☁️ חיבור חשבונות ענן</h2>
+    <p class="modal-sub" id="cloud-intro">חבר את חשבונות הענן שלך פעם אחת,
+      והגלריה תדע לראות את התמונות שם, מאיפה כל תמונה באה, ולאן מחיקה
+      מתפשטת. <b>החיבור והאיתור לא מורידים שום תמונה למחשב</b> —
+      רק רשימת קבצים (מטא-דאטה). הורדה לתיוג קורית רק בסריקה עמוקה
+      שתאשר בנפרד לכל מקור. סיסמת החשבון לא נמסרת לגלריה: האישור
+      נעשה בדפדפן מול Google / Microsoft / Dropbox עצמן.</p>
+    <div id="cloud-attention" class="cloud-attention" hidden></div>
+    <div id="cloud-providers">טוען חשבונות…</div>
+    <div id="cloud-adb" class="cloud-adb"></div>
+    <div class="modal-actions">
+      <button class="soft-btn" id="cloud-snooze">אל תקפיץ שוב שבוע</button>
+      <button class="soft-btn" data-close>סגור</button>
+    </div>
   </div>
 </div>
 

@@ -485,9 +485,9 @@ input[type="checkbox"]{width:19px;height:19px;accent-color:var(--accent1);flex:n
 /* 1.6.0 pipeline: approval, chunks, face clusters */
 #job-chunk{font-weight:700;margin-top:4px}
 .job-controls{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
-.approve-source{display:flex;gap:8px;align-items:flex-start;padding:10px 12px;margin:8px 0;border:1px solid var(--border,#333);border-radius:12px;cursor:pointer}
+.approve-source{display:flex;gap:8px;align-items:flex-start;padding:10px 12px;margin:8px 0;border:1px solid var(--line);border-radius:12px;cursor:pointer}
 #discover-all-btn{width:100%;margin:10px 0}
-.face-cluster{display:flex;gap:12px;align-items:center;padding:10px 0;border-bottom:1px solid var(--border,#333)}
+.face-cluster{display:flex;gap:12px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}
 .face-thumb{width:72px;height:72px;object-fit:cover;border-radius:14px}
 .face-info{flex:1;min-width:140px}
 .face-cluster input{flex:1;min-width:120px;padding:10px;border-radius:10px}
@@ -504,7 +504,7 @@ input[type="checkbox"]{width:19px;height:19px;accent-color:var(--accent1);flex:n
 
 /* 1.9.0 engines catalog */
 .modal-card.wide{width:min(760px,100%);max-height:88vh;overflow:auto}
-.engine-card{border:1px solid var(--border,#333);border-radius:14px;
+.engine-card{border:1px solid var(--line);border-radius:14px;
   padding:14px;margin:10px 0}
 .engine-head{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .engine-icon{font-size:24px}
@@ -523,3 +523,46 @@ input[type="checkbox"]{width:19px;height:19px;accent-color:var(--accent1);flex:n
 .adb-install-btn{margin-top:9px}
 .unavailable-source{line-height:1.6}
 .count-note{cursor:help;color:var(--muted)}
+
+/* ---- cloud accounts 2.0.0 ---- */
+.cloud-accounts-btn{display:flex;align-items:center;gap:8px;width:100%;
+  margin-top:8px;padding:12px 14px;border:0;border-radius:14px;cursor:pointer;
+  font:inherit;font-weight:800;color:#fff;
+  background:linear-gradient(135deg,#2563eb,#7c3aed);
+  box-shadow:0 6px 18px rgba(80,70,229,.35)}
+.cloud-accounts-btn:hover{filter:brightness(1.08)}
+.cloud-badge{background:#f59e0b;color:#1c1206;border-radius:999px;
+  min-width:22px;padding:1px 7px;font-size:12px;font-weight:900;text-align:center}
+.cloud-card{max-width:880px}
+.cloud-attention{background:rgba(245,158,11,.14);
+  border:1px solid rgba(245,158,11,.55);border-radius:14px;
+  padding:12px 14px;margin:10px 0;line-height:1.55}
+.cloud-provider{border:1px solid var(--line);border-radius:16px;
+  padding:16px;margin:12px 0;background:var(--panel2)}
+.cloud-provider.attention{border-color:rgba(245,158,11,.75);
+  box-shadow:0 0 0 2px rgba(245,158,11,.18)}
+.cloud-provider.focus{outline:3px solid rgba(124,58,237,.55)}
+.cloud-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.cloud-head h3{margin:0;font-size:19px}
+.cloud-icon{font-size:26px}
+.cloud-pill{margin-inline-start:auto;border-radius:999px;padding:4px 12px;
+  font-weight:800;font-size:13px}
+.cloud-pill.ok{background:rgba(34,197,94,.18);color:#4ade80}
+.cloud-pill.off{background:rgba(239,68,68,.16);color:#f87171}
+.cloud-pill.manual{background:rgba(148,163,184,.2);color:#cbd5e1}
+.cloud-desc,.cloud-evidence,.cloud-perm{line-height:1.55;margin:8px 0}
+.cloud-evidence{background:rgba(245,158,11,.12);border-radius:10px;
+  padding:8px 11px}
+.cloud-account{font-weight:800;margin:8px 0}
+.cloud-perms{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}
+.cloud-perm{border-radius:10px;padding:9px 11px;
+  background:rgba(148,163,184,.1);margin:0}
+@media(max-width:640px){.cloud-perms{grid-template-columns:1fr}}
+.cloud-steps{line-height:1.7;margin:8px 0;padding-inline-start:22px}
+.cloud-setup{display:grid;gap:8px;margin:10px 0}
+.cloud-setup input{width:100%;box-sizing:border-box;padding:10px 12px;
+  border-radius:10px;border:1px solid var(--line);
+  background:transparent;color:inherit;font:inherit}
+.cloud-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.cloud-adb{line-height:1.6;border-radius:12px;padding:11px 13px;margin:12px 0;
+  background:rgba(59,130,246,.12);word-break:break-all}

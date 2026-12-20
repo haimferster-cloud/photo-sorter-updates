@@ -437,7 +437,7 @@ def _copy_node(photo, evidence=None):
             "לא ידוע מהאינדקס אם גיבוי הענן של הטלפון פעיל — "
             "בדוק באפליקציית הגיבוי לפני מחיקה מלאה")
         return node
-    if source in ("google-drive", "onedrive") and photo.cloud_id:
+    if source in ("google-drive", "onedrive", "dropbox") and photo.cloud_id:
         label = PROVIDER_LABELS[source]
         node.update(kind="cloud_api", label=f"{KIND_LABELS['cloud_api']} · {label}",
                     delete_effect=f"מחיקה דרך ה-API מעבירה לפח "
