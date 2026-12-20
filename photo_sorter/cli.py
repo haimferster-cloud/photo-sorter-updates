@@ -34,17 +34,40 @@ def _make_tagger(args):
     return None
 
 
-def _tag_and_store(index, photos, tagger):
-    if tagger:
-        for i, photo in enumerate(photos, 1):
+def _changes_line(stats):
+    parts = [f"{stats.get('new', 0)} חדשות",
+             f"{stats.get('changed', 0)} שונו",
+             f"{stats.get('unchanged', 0)} ללא שינוי"]
+    if stats.get("returned"):
+        parts.append(f"{stats['returned']} חזרו")
+    if stats.get("missing"):
+        parts.append(f"{stats['missing']} נעלמו מהמקור (הוסתרו, לא נמחקו)")
+    if stats.get("errors"):
+        parts.append(f"{stats['errors']} שגיאות")
+    return " · ".join(parts)
+
+
+def _tag_and_store(index, photos, tagger, stats=None):
+    """Tag only new/changed, upsert, mark disappeared as missing."""
+    if stats is not None:
+        changed = set(stats.get("changed_paths", []))
+        photos_todo = [p for p in photos if p.path in changed]
+    else:
+        photos_todo = photos
+    if tagger and photos_todo:
+        for i, photo in enumerate(photos_todo, 1):
             tagger.tag(photo)
             if hasattr(tagger, "embed"):
                 vec = tagger.embed(photo)
                 if vec:
                     index.set_embedding(photo.path, vec)
-            print(f"\r  מתייג {i}/{len(photos)}", end="")
+            print(f"\r  מתייג רק חדשות/שונות {i}/{len(photos_todo)}", end="")
         print()
+    elif tagger:
+        print("אין חדשות/שונות — אין מה לתייג מחדש")
     index.upsert_many(photos)
+    if stats and stats.get("missing_paths"):
+        index.mark_missing(stats["missing_paths"])
     return len(photos)
 
 
@@ -276,13 +299,16 @@ def main(argv=None):
             if not root.exists():
                 print(f"לא קיים, דולג: {root}")
                 continue
-            print(f"סורק {root} ...")
+            print(f"בודק שינויים ב-{root} מול הזיכרון ...")
+            stats = {}
             photos = scan_folder(root, include_videos=args.videos,
-                                 progress=lambda n, p: print(f"\r  {n}", end=""))
+                                 existing=index.existing_map(),
+                                 stats_out=stats,
+                                 progress=lambda n, p: print(f"\r  נבדקו {n}", end=""))
             print()
-            _tag_and_store(index, photos, tagger)
+            _tag_and_store(index, photos, tagger, stats=stats)
             total += len(photos)
-            print(f"  נמצאו {len(photos)} תמונות")
+            print(f"  {len(photos)} תמונות · {_changes_line(stats)}")
         print(f"סה\"כ באינדקס: {index.count()} (נסרקו עכשיו {total})")
         return 0
 
@@ -302,9 +328,12 @@ def main(argv=None):
             print(line)
         print(f"נמשכו {len(files)} קבצים ל-{args.dest}")
         if args.scan:
-            photos = scan_folder(Path(args.dest), source=f"adb:{serial}")
+            stats = {}
+            photos = scan_folder(Path(args.dest), source=f"adb:{serial}",
+                                 existing=index.existing_map(),
+                                 stats_out=stats, complete=False)
             index.upsert_many(photos)
-            print(f"נסרקו ותויגו {len(photos)} תמונות מהטלפון")
+            print(f"{len(photos)} תמונות מהטלפון · {_changes_line(stats)}")
         return 0
 
     if args.cmd == "search":
@@ -420,16 +449,23 @@ def main(argv=None):
         if not serial:
             print(err or "לא נמצא טלפון. חבר USB, הפעל USB debugging: adb devices")
             return 1
+        pull_stats = {}
         paths, remote_map = adb_pull_all(
             serial, Path(args.dest), include_videos=args.videos,
-            progress=lambda i, n: print(f"\r  {i}/{n}", end=""))
+            stats_out=pull_stats,
+            progress=lambda i, n: print(f"\r  בודק שינויים {i}/{n}", end=""))
         print()
         if not args.no_scan:
+            stats = {}
             photos = scan_files(paths, source=f"adb:{serial}",
                                 remote_map=remote_map,
-                                progress=lambda i, n: print(f"\r  סורק {i}/{n}", end=""))
+                                existing=index.existing_map(),
+                                stats_out=stats,
+                                complete=bool(pull_stats.get("complete")),
+                                progress=lambda i, n: print(f"\r  בודק מול הזיכרון {i}/{n}", end=""))
             print()
-            _tag_and_store(index, photos, _make_tagger(args))
+            print(_changes_line(stats))
+            _tag_and_store(index, photos, _make_tagger(args), stats=stats)
             print(f"באינדקס: {index.count()} תמונות מכל המקורות")
         return 0
 
@@ -456,17 +492,24 @@ def main(argv=None):
                     print(item.get("filename"), item.get("id"))
                 print("לספרייה המלאה: הורד Google Takeout והרץ takeout <zip>")
                 return 0
+            mirror_stats = {}
             if args.service == "drive":
-                paths, id_map = cloud.drive_mirror(limit=args.limit)
+                paths, id_map = cloud.drive_mirror(
+                    limit=args.limit, stats_out=mirror_stats)
                 source = "google-drive"
             else:
-                paths, id_map = cloud.onedrive_mirror(limit=args.limit)
+                paths, id_map = cloud.onedrive_mirror(
+                    limit=args.limit, stats_out=mirror_stats)
                 source = "onedrive"
         except Exception as e:
             print(e)
             return 1
-        photos = scan_files(paths, source=source, cloud_map=id_map)
-        _tag_and_store(index, photos, _make_tagger(args))
+        stats = {}
+        photos = scan_files(paths, source=source, cloud_map=id_map,
+                            existing=index.existing_map(), stats_out=stats,
+                            complete=bool(mirror_stats.get("complete")))
+        print(_changes_line(stats))
+        _tag_and_store(index, photos, _make_tagger(args), stats=stats)
         print(f"באינדקס: {index.count()} תמונות מכל המקורות")
         return 0
 
@@ -474,14 +517,18 @@ def main(argv=None):
         from . import cloud
         from .people import People
         paths, info = cloud.takeout_import(Path(args.source).expanduser())
-        photos = scan_files(paths, source="google-photos-takeout")
+        stats = {}
+        photos = scan_files(paths, source="google-photos-takeout",
+                            existing=index.existing_map(), stats_out=stats,
+                            complete=False)
         for photo in photos:
             meta = info.get(photo.path, {})
             if meta.get("description"):
                 photo.caption = meta["description"]
             if meta.get("people"):
                 photo.people = meta["people"]
-        _tag_and_store(index, photos, _make_tagger(args))
+        print(_changes_line(stats))
+        _tag_and_store(index, photos, _make_tagger(args), stats=stats)
         people = People(Path(args.db))
         for photo in photos:
             for name in photo.people:
@@ -616,12 +663,13 @@ def main(argv=None):
                   f"דולגו {stats['skipped_dirs']} תיקיות מערכת/מטמון. "
                   "שום דבר לא נשמר.")
             return 0
-        existing = {p.path: p for p in index.all()}
-        print("סורק את כל המחשב (אינקרמנטלי: קבצים שלא השתנו מדולגים)...")
+        existing = index.existing_map()
+        print("בודק שינויים בכל המחשב מול הזיכרון (רק שם/גודל/זמן; "
+              "ללא שינוי מדולג בלי hash/תיוג)...")
         photos, stats = computer.scan_pc(
             existing=existing, user_only=user_only, drives=drives,
             include=include, exclude=exclude, include_videos=args.videos,
-            progress=lambda n, p: print(f"\r  {n}", end=""))
+            progress=lambda n, p: print(f"\r  נבדקו {n}", end=""))
         print()
         tagger = _make_tagger(args)
         if tagger:
@@ -637,10 +685,10 @@ def main(argv=None):
                 print(f"\r  מתייג {i}/{len(todo)}", end="")
             print()
         index.upsert_many(photos)
-        print(f"מהמחשב: {len(photos)} תמונות "
-              f"({stats['new']} חדשות/שונות, {stats['reused']} ללא שינוי, "
-              f"דולגו {stats['skipped_dirs']} תיקיות מערכת/מטמון, "
-              f"{stats['errors']} שגיאות)")
+        if stats.get("missing_paths"):
+            index.mark_missing(stats["missing_paths"])
+        print(f"מהמחשב: {len(photos)} תמונות · {_changes_line(stats)} · "
+              f"דולגו {stats['skipped_dirs']} תיקיות מערכת/מטמון")
         print(f"סה\"כ באינדקס (גלריה אחת): {index.count()} מכל המקורות")
         return 0
 
@@ -652,6 +700,9 @@ def main(argv=None):
     if args.cmd == "stats":
         photos = index.all()
         print(f"תמונות באינדקס: {len(photos)}")
+        missing_n = index.count(include_missing=True) - len(photos)
+        if missing_n:
+            print(f"נעלמו מהמקור (מוסתרות, נשמרות בזיכרון): {missing_n}")
         from collections import Counter
         for source, n in Counter(p.source for p in photos).most_common():
             print(f"  מקור {source}: {n}")

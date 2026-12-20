@@ -97,48 +97,71 @@ def adb_phone_inventory(serial, adb="adb", full=True, include_videos=False,
     return out
 
 
-def adb_phone_sizes(serial, remote_paths, adb="adb", batch=200):
-    """{remote_path: size} via batched stat. Missing -> absent."""
-    sizes = {}
+def adb_phone_metadata(serial, remote_paths, adb="adb", batch=200):
+    """{remote_path: (size, mtime_epoch)} via batched stat."""
+    meta = {}
     for i in range(0, len(remote_paths), batch):
         chunk = [p for p in remote_paths[i:i + batch] if "'" not in p]
         if not chunk:
             continue
         quoted = " ".join(f"'{p}'" for p in chunk)
         try:
-            r = _adb(serial, ["shell", f"stat -c '%s %n' {quoted} 2>/dev/null"],
+            r = _adb(serial, ["shell",
+                              f"stat -c '%s %Y %n' {quoted} 2>/dev/null"],
                      adb=adb, timeout=300)
         except Exception:
             continue
         for line in r.stdout.splitlines():
-            size, _, path = line.partition(" ")
-            if size.isdigit() and path:
-                sizes[path.strip()] = int(size)
-    return sizes
+            parts = line.split(" ", 2)
+            if len(parts) == 3 and parts[0].isdigit() \
+                    and parts[1].isdigit():
+                meta[parts[2].strip()] = (int(parts[0]), int(parts[1]))
+    return meta
+
+
+def adb_phone_sizes(serial, remote_paths, adb="adb", batch=200):
+    """{remote_path: size} (kept for compatibility)."""
+    return {p: size for p, (size, _m) in
+            adb_phone_metadata(serial, remote_paths, adb=adb,
+                               batch=batch).items()}
 
 
 def adb_pull_all(serial, dest: Path, adb="adb", full=True,
-                 include_videos=False, log=print, progress=None):
-    """Incremental pull of ALL phone photos, preserving folder structure.
+                 include_videos=False, log=print, progress=None,
+                 stats_out=None):
+    """Incremental pull of ALL phone photos, preserving structure.
 
-    Mirror layout: dest/<serial>/sdcard/<relative path>. Files already
-    mirrored with the same size are skipped, so nightly runs are fast.
+    Mirror: dest/<serial>/sdcard/<relative path>. A file is pulled
+    only when its phone size or mtime differs from the local mirror
+    (metadata check first); unchanged files are not transferred.
+    stats_out gets total/pulled/skipped_unchanged/failed/remote_paths.
     Returns (local_paths, remote_map) where remote_map[local]=remote.
+    Files deleted on the phone are NOT deleted from the mirror; the
+    caller marks them missing in the index via the inventory.
     """
     dest = Path(dest)
     base = dest / serial
     remote_paths = adb_phone_inventory(serial, adb=adb, full=full,
                                        include_videos=include_videos, log=log)
-    sizes = adb_phone_sizes(serial, remote_paths, adb=adb)
+    meta = adb_phone_metadata(serial, remote_paths, adb=adb)
     local_paths, remote_map = [], {}
     pulled = skipped = failed = 0
+    failed_paths = []
     for i, remote in enumerate(remote_paths, 1):
         rel = remote.lstrip("/")
         local = base / rel
         remote_map[str(local)] = remote
         local_paths.append(str(local))
-        if local.exists() and sizes.get(remote) in (None, local.stat().st_size) \
-                and local.stat().st_size > 0:
+        size, mtime = meta.get(remote, (None, None))
+        unchanged = False
+        if local.exists() and local.stat().st_size > 0:
+            st = local.stat()
+            if size is None:
+                unchanged = True   # no metadata: keep mirror, don't re-pull
+            elif st.st_size == size and (
+                    mtime is None or abs(st.st_mtime - mtime) <= 2):
+                unchanged = True
+        if unchanged:
             skipped += 1
         else:
             local.parent.mkdir(parents=True, exist_ok=True)
@@ -147,16 +170,30 @@ def adb_pull_all(serial, dest: Path, adb="adb", full=True,
                          adb=adb, timeout=1800)
                 if local.exists() and local.stat().st_size > 0:
                     pulled += 1
+                    if mtime:
+                        try:
+                            os.utime(local, (mtime, mtime))
+                        except OSError:
+                            pass
                 else:
                     failed += 1
+                    failed_paths.append(remote)
                     log(f"נכשל: {remote} {(r.stderr or '').strip()[:120]}")
             except Exception as e:
                 failed += 1
+                failed_paths.append(remote)
                 log(f"נכשל: {remote} {e}")
         if progress:
             progress(i, len(remote_paths))
-    log(f"טלפון {serial}: נמשכו {pulled}, כבר היו {skipped}, נכשלו {failed}, "
+    log(f"טלפון {serial}: נמשכו {pulled} חדשות/שונות, "
+        f"{skipped} ללא שינוי (לא נמשכו), נכשלו {failed}, "
         f"סה\"כ {len(remote_paths)}")
+    if stats_out is not None:
+        stats_out.update({"total": len(remote_paths), "pulled": pulled,
+                          "skipped_unchanged": skipped, "failed": failed,
+                          "failed_paths": failed_paths,
+                          "remote_paths": list(remote_paths),
+                          "complete": full and failed == 0})
     return local_paths, remote_map
 
 

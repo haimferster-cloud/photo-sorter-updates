@@ -81,6 +81,7 @@ class Job:
         self.done = 0                # scanned in this phase
         self.total = None            # total in this phase (None=unknown)
         self.found = 0               # photos found so far (whole job)
+        self.changes = {}            # new/changed/unchanged/missing...
         self._phase_started = self.started
         self._phase_done0 = 0
 
@@ -89,7 +90,7 @@ class Job:
         self.progress = str(line)
 
     def set_progress(self, done=None, total=None, found=None, phase=None,
-                     source=None, current=None):
+                     source=None, current=None, changes=None):
         now = time.time()
         if phase is not None and phase != self.phase:
             self.phase = phase
@@ -114,6 +115,10 @@ class Job:
             self.source = source
         if current is not None:
             self.current = str(current)
+        if changes is not None:
+            self.changes = {k: changes.get(k, 0) for k in
+                            ("new", "changed", "unchanged", "returned",
+                             "missing", "errors")}
 
     def finish(self, status, result):
         self.status = status
@@ -144,12 +149,26 @@ class Job:
                 "phase": self.phase, "source": self.source,
                 "current": self.current,
                 "done": self.done, "total": self.total,
-                "found": self.found,
+                "found": self.found, "changes": self.changes,
                 "percent": (round(percent, 1) if percent is not None
                             else None),
                 "elapsed_sec": round(elapsed),
                 "eta_sec": (round(eta) if eta is not None else None),
                 "rate_per_sec": (round(rate, 1) if rate else None)}
+
+
+def changes_summary(stats) -> str:
+    """One Hebrew line: what the change-check actually found."""
+    parts = [f"{stats.get('new', 0):,} חדשות",
+             f"{stats.get('changed', 0):,} שונו",
+             f"{stats.get('unchanged', 0):,} ללא שינוי"]
+    if stats.get("returned"):
+        parts.append(f"{stats['returned']:,} חזרו")
+    if stats.get("missing"):
+        parts.append(f"{stats['missing']:,} נעלמו מהמקור (הוסתרו, לא נמחקו)")
+    if stats.get("errors"):
+        parts.append(f"{stats['errors']:,} שגיאות")
+    return " · ".join(parts)
 
 
 class Gallery:
@@ -411,9 +430,9 @@ class Gallery:
     # ------------------------------------------------------------ jobs
     def start_job(self, kind, options):
         titles = {
-            "scan_pc": "סריקת כל המחשב",
-            "scan_folder": "סריקת תיקייה",
-            "phone": "משיכת כל הטלפון (ADB)",
+            "scan_pc": "בדיקת שינויים בכל המחשב",
+            "scan_folder": "בדיקת שינויים בתיקייה",
+            "phone": "בדיקת שינויים בטלפון (ADB)",
             "cloud_drive": "סריקת Google Drive",
             "cloud_onedrive": "סריקת OneDrive",
             "takeout": "ייבוא Google Takeout",
@@ -451,25 +470,38 @@ class Gallery:
                     "pip install open-clip-torch")
         return None
 
-    def _store(self, job, index, photos, tagger, only_paths=None):
-        job.set_progress(found=len(photos))
+    def _store(self, job, index, photos, tagger, only_paths=None,
+               stats=None):
+        """Tag ONLY new/changed (only_paths), upsert, mark missing.
+
+        Unchanged photos keep stored hash/tags/caption/people and are
+        never re-hashed or re-tagged on a rescan.
+        """
+        job.set_progress(found=len(photos),
+                         changes=stats or {})
         if tagger:
             todo = [p for p in photos
                     if only_paths is None or p.path in only_paths]
-            job.set_progress(phase="מתייג עם המודל המקומי", done=0,
-                             total=len(todo), found=len(photos))
-            for i, photo in enumerate(todo, 1):
-                tagger.tag(photo)
-                if hasattr(tagger, "embed"):
-                    vec = tagger.embed(photo)
-                    if vec:
-                        index.set_embedding(photo.path, vec)
-                job.set_progress(done=i, current=photo.path)
-                if i % 50 == 0 or i == len(todo):
-                    job.say(f"מתייג {i:,}/{len(todo):,}")
-        job.set_progress(phase="שומר לאינדקס", done=len(photos),
-                         total=len(photos), found=len(photos))
+            if todo:
+                job.set_progress(phase="מתייג רק חדשות/שונות", done=0,
+                                 total=len(todo), found=len(photos))
+                for i, photo in enumerate(todo, 1):
+                    tagger.tag(photo)
+                    if hasattr(tagger, "embed"):
+                        vec = tagger.embed(photo)
+                        if vec:
+                            index.set_embedding(photo.path, vec)
+                    job.set_progress(done=i, current=photo.path)
+                    if i % 50 == 0 or i == len(todo):
+                        job.say(f"מתייג {i:,}/{len(todo):,} חדשות/שונות")
+            else:
+                job.say("אין חדשות/שונות — אין מה לתייג מחדש")
+        job.set_progress(phase="שומר זיכרון לאינדקס", done=len(photos),
+                         total=len(photos), found=len(photos),
+                         changes=stats or {})
         index.upsert_many(photos)
+        if stats and stats.get("missing_paths"):
+            index.mark_missing(stats["missing_paths"])
 
     def _run_job(self, job, options):
         index = self._index()
@@ -493,9 +525,10 @@ class Gallery:
 
             if kind == "scan_pc":
                 from . import computer
-                existing = {p.path: p for p in index.all()}
-                job.say("מחפש תמונות בכל המחשב (אינקרמנטלי)...")
-                job.set_progress(phase="מחפש תמונות בכל הכוננים",
+                existing = index.existing_map()
+                job.say("בודק שינויים בכל המחשב מול הזיכרון "
+                        "(שם/גודל/זמן בלבד, בלי לסרוק הכול מחדש)...")
+                job.set_progress(phase="בודק שינויים בכל הכוננים",
                                  source="💻 המחשב", done=0, total=None)
                 photos, stats = computer.scan_pc(
                     existing=existing,
@@ -504,34 +537,43 @@ class Gallery:
                     include=options.get("include") or None,
                     exclude=options.get("exclude") or None,
                     include_videos=bool(options.get("videos")),
-                    progress=scanned("סורק תמונות מהמחשב", "💻 המחשב"),
+                    progress=scanned("בודק שינויים במחשב", "💻 המחשב"),
                     on_found=lambda n: job.set_progress(found=n, done=n),
                     on_total=lambda n: job.set_progress(
-                        phase="סורק תמונות מהמחשב", done=0, total=n,
+                        phase="בודק שינויים במחשב", done=0, total=n,
                         found=n))
+                job.set_progress(changes=stats)
+                job.say("בדיקת שינויים: " + changes_summary(stats))
                 self._store(job, index, photos, self._tagger(job, options),
-                            only_paths=set(stats["changed_paths"]))
-                result = (f"מהמחשב: {len(photos):,} תמונות "
-                          f"({stats['new']:,} חדשות, "
-                          f"{stats['reused']:,} ללא שינוי). "
+                            only_paths=set(stats["changed_paths"]),
+                            stats=stats)
+                result = (f"מהמחשב: {len(photos):,} תמונות · "
+                          f"{changes_summary(stats)}. "
                           f"באינדקס {index.count():,} מכל המקורות")
             elif kind == "scan_folder":
                 folder = Path(options.get("folder", "")).expanduser()
                 if not folder.exists():
                     raise ValueError(f"התיקייה לא קיימת: {folder}")
-                job.say(f"סורק {folder} ...")
-                job.set_progress(phase="מחפש תמונות בתיקייה",
+                job.say(f"בודק שינויים ב-{folder} מול הזיכרון...")
+                job.set_progress(phase="בודק שינויים בתיקייה",
                                  source=f"📁 {folder}", done=0, total=None)
+                stats = {}
                 photos = scan_folder(
                     folder, include_videos=bool(options.get("videos")),
-                    progress=scanned("סורק תמונות מהתיקייה",
+                    existing=index.existing_map(), stats_out=stats,
+                    progress=scanned("בודק שינויים בתיקייה",
                                      f"📁 {folder}"),
                     on_found=lambda n: job.set_progress(found=n, done=n),
                     on_total=lambda n: job.set_progress(
-                        phase="סורק תמונות מהתיקייה", done=0, total=n,
+                        phase="בודק שינויים בתיקייה", done=0, total=n,
                         found=n))
-                self._store(job, index, photos, self._tagger(job, options))
-                result = (f"נסרקו {len(photos):,} תמונות מ-{folder}. "
+                job.set_progress(changes=stats)
+                job.say("בדיקת שינויים: " + changes_summary(stats))
+                self._store(job, index, photos, self._tagger(job, options),
+                            only_paths=set(stats["changed_paths"]),
+                            stats=stats)
+                result = (f"{folder}: {len(photos):,} תמונות · "
+                          f"{changes_summary(stats)}. "
                           f"באינדקס {index.count():,}")
             elif kind == "phone":
                 from .sources import adb_pull_all
@@ -540,44 +582,64 @@ class Gallery:
                     raise ValueError(err or "לא נמצא טלפון. חבר USB "
                                             "והפעל USB debugging")
                 dest = self.db_path.parent / "phone_mirror"
-                job.say(f"מושך את כל התמונות מהטלפון {devices[0]} "
-                        "(כל /sdcard, כל האפליקציות)...")
-                job.set_progress(phase="ממפה תמונות בטלפון",
+                job.say(f"בודק שינויים בטלפון {devices[0]} "
+                        "(כל /sdcard; מושך רק חדשות/שונות)...")
+                job.set_progress(phase="בודק שינויים בטלפון",
                                  source="📱 טלפון", done=0, total=None)
+                pull_stats = {}
                 paths, remote_map = adb_pull_all(
                     devices[0], dest, log=job.say,
                     include_videos=bool(options.get("videos")),
-                    progress=listed("מושך תמונות מהטלפון", "📱 טלפון"))
-                job.set_progress(phase="סורק את תמונות הטלפון", done=0,
-                                 total=len(paths), found=len(paths))
+                    stats_out=pull_stats,
+                    progress=listed("בודק שינויים בטלפון", "📱 טלפון"))
+                job.set_progress(phase="בודק שינויים מול הזיכרון",
+                                 done=0, total=len(paths),
+                                 found=len(paths))
+                stats = {}
                 photos = scan_files(
                     paths, source=f"adb:{devices[0]}",
                     remote_map=remote_map,
-                    progress=listed("סורק את תמונות הטלפון", "📱 טלפון"))
-                self._store(job, index, photos, self._tagger(job, options))
-                result = (f"מהטלפון: {len(photos):,} תמונות מכל "
-                          f"התיקיות. באינדקס {index.count():,}")
+                    existing=index.existing_map(), stats_out=stats,
+                    complete=bool(pull_stats.get("complete")),
+                    progress=listed("בודק שינויים מול הזיכרון", "📱 טלפון"))
+                job.set_progress(changes=stats)
+                job.say("בדיקת שינויים: " + changes_summary(stats))
+                self._store(job, index, photos, self._tagger(job, options),
+                            only_paths=set(stats["changed_paths"]),
+                            stats=stats)
+                result = (f"מהטלפון: {len(photos):,} תמונות · "
+                          f"{changes_summary(stats)}. "
+                          f"באינדקס {index.count():,}")
             elif kind in ("cloud_drive", "cloud_onedrive"):
                 from . import cloud
                 label = ("☁️ Google Drive" if kind == "cloud_drive"
                          else "☁️ OneDrive")
-                job.set_progress(phase=f"רושם תמונות ב-{label}",
+                job.set_progress(phase=f"בודק שינויים ב-{label}",
                                  source=label, done=0, total=None)
+                mirror_stats = {}
                 if kind == "cloud_drive":
                     paths, id_map = cloud.drive_mirror(
-                        log=job.say,
-                        progress=listed(f"מוריד מ-{label}", label))
+                        log=job.say, stats_out=mirror_stats,
+                        progress=listed(f"בודק שינויים ב-{label}", label))
                     source = "google-drive"
                 else:
                     paths, id_map = cloud.onedrive_mirror(
-                        log=job.say,
-                        progress=listed(f"מוריד מ-{label}", label))
+                        log=job.say, stats_out=mirror_stats,
+                        progress=listed(f"בודק שינויים ב-{label}", label))
                     source = "onedrive"
+                stats = {}
                 photos = scan_files(
                     paths, source=source, cloud_map=id_map,
-                    progress=listed(f"סורק תמונות מ-{label}", label))
-                self._store(job, index, photos, self._tagger(job, options))
-                result = (f"מהענן: {len(photos):,} תמונות. "
+                    existing=index.existing_map(), stats_out=stats,
+                    complete=bool(mirror_stats.get("complete")),
+                    progress=listed("בודק שינויים מול הזיכרון", label))
+                job.set_progress(changes=stats)
+                job.say("בדיקת שינויים: " + changes_summary(stats))
+                self._store(job, index, photos, self._tagger(job, options),
+                            only_paths=set(stats["changed_paths"]),
+                            stats=stats)
+                result = (f"{label}: {len(photos):,} תמונות · "
+                          f"{changes_summary(stats)}. "
                           f"באינדקס {index.count():,}")
             elif kind == "takeout":
                 from . import cloud
@@ -589,22 +651,29 @@ class Gallery:
                                  total=None)
                 paths, info = cloud.takeout_import(source, log=job.say)
                 job.set_progress(found=len(paths))
+                stats = {}
                 photos = scan_files(
                     paths, source="google-photos-takeout",
-                    progress=listed("סורק תמונות Takeout",
+                    existing=index.existing_map(), stats_out=stats,
+                    complete=False,  # partial import: never mark missing
+                    progress=listed("בודק שינויים מול הזיכרון",
                                     "🌈 Google Photos"))
                 for photo in photos:
                     meta = info.get(photo.path, {})
-                    if meta.get("description"):
+                    if meta.get("description") and not photo.caption:
                         photo.caption = meta["description"]
-                    if meta.get("people"):
+                    if meta.get("people") and not photo.people:
                         photo.people = meta["people"]
-                self._store(job, index, photos, self._tagger(job, options))
+                job.set_progress(changes=stats)
+                self._store(job, index, photos, self._tagger(job, options),
+                            only_paths=set(stats["changed_paths"]),
+                            stats=stats)
                 people = self._people()
                 for photo in photos:
                     for name in photo.people:
                         people.tag_paths([photo.path], name, source="takeout")
-                result = (f"יובאו {len(photos):,} תמונות מ-Takeout. "
+                result = (f"יובאו {len(photos):,} תמונות מ-Takeout · "
+                          f"{changes_summary(stats)}. "
                           f"באינדקס {index.count():,}")
             elif kind in ("cloud_auth_google", "cloud_auth_microsoft"):
                 from . import cloud

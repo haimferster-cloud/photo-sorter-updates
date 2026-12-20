@@ -19,6 +19,7 @@ same tagging/gallery/dedupe pipeline works on everything.
 from __future__ import annotations
 
 import json
+import os
 import time
 import urllib.parse
 import urllib.request
@@ -80,6 +81,32 @@ def _http(method, url, token="", data=None, headers=None, timeout=120):
 def _http_json(method, url, token="", data=None, headers=None):
     status, raw = _http(method, url, token=token, data=data, headers=headers)
     return json.loads(raw.decode("utf-8")) if raw else {}
+
+
+def _iso_epoch(value):
+    """ISO-8601 cloud timestamp -> epoch seconds (0 if unknown)."""
+    if not value:
+        return 0.0
+    try:
+        from datetime import datetime, timezone
+        text = str(value).replace("Z", "+00:00")
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return 0.0
+
+
+def _mirror_unchanged(local: Path, size, modified_epoch) -> bool:
+    if not local.exists() or local.stat().st_size == 0:
+        return False
+    st = local.stat()
+    if size is not None and str(st.st_size) != str(size):
+        return False
+    if modified_epoch and st.st_mtime < modified_epoch - 2:
+        return False
+    return True
 
 
 def _oauth_loopback(auth_url_template, token_url, client_id, client_secret,
@@ -233,30 +260,46 @@ def drive_delete(file_id, approved=False, permanent=False):
     return f"Drive {file_id}: הועבר לפח Drive"
 
 
-def drive_mirror(log=print, limit=0, progress=None):
-    """Download Drive images into the local mirror. Returns local paths
-    and a map local -> drive file id."""
+def drive_mirror(log=print, limit=0, progress=None, stats_out=None):
+    """Incremental Drive mirror: list metadata, download only
+    new/changed (size or modifiedTime differs from local mirror).
+    Returns (local_paths, id_map). stats_out: total/downloaded/
+    skipped_unchanged/failed/complete (complete=False when limited,
+    so the caller must not mark unlisted files missing)."""
     items = drive_list_images(log=log, limit=limit)
     base = MIRROR / "google-drive"
     paths, id_map = [], {}
+    downloaded = skipped = failed = 0
     for i, item in enumerate(items, 1):
         name = item.get("name") or item["id"]
         local = base / f"{item['id'][:12]}_{name}"
         id_map[str(local)] = item["id"]
         paths.append(str(local))
-        if local.exists() and str(local.stat().st_size) == str(item.get("size")):
-            if progress:
-                progress(i, len(items))
-            continue
-        try:
-            drive_download(item["id"], local)
-        except Exception as e:
-            log(f"Drive הורדה נכשלה {name}: {e}")
+        modified = _iso_epoch(item.get("modifiedTime"))
+        if _mirror_unchanged(local, item.get("size"), modified):
+            skipped += 1
+        else:
+            try:
+                drive_download(item["id"], local)
+                downloaded += 1
+                if modified:
+                    try:
+                        os.utime(local, (modified, modified))
+                    except OSError:
+                        pass
+            except Exception as e:
+                failed += 1
+                log(f"Drive הורדה נכשלה {name}: {e}")
         if progress:
             progress(i, len(items))
         if i % 100 == 0:
             log(f"Drive: {i}/{len(items)}")
-    log(f"Drive: {len(paths)} תמונות במראה המקומית")
+    log(f"Drive: {len(paths)} תמונות ({downloaded} הורדו חדשות/שונות, "
+        f"{skipped} ללא שינוי, {failed} נכשלו)")
+    if stats_out is not None:
+        stats_out.update({"total": len(items), "downloaded": downloaded,
+                          "skipped_unchanged": skipped, "failed": failed,
+                          "complete": not limit and failed == 0})
     return paths, id_map
 
 
@@ -365,25 +408,40 @@ def onedrive_delete(item_id, approved=False):
     return f"OneDrive {item_id}: הועבר לסל המחזור של OneDrive"
 
 
-def onedrive_mirror(log=print, limit=0, progress=None):
+def onedrive_mirror(log=print, limit=0, progress=None, stats_out=None):
+    """Incremental OneDrive mirror: metadata list, download only
+    new/changed. Same stats contract as drive_mirror."""
     items = onedrive_list_images(log=log, limit=limit)
     base = MIRROR / "onedrive"
     paths, id_map = [], {}
+    downloaded = skipped = failed = 0
     for i, item in enumerate(items, 1):
         local = base / f"{item['id'][:16]}_{item.get('name') or item['id']}"
         id_map[str(local)] = item["id"]
         paths.append(str(local))
-        if local.exists() and local.stat().st_size == item.get("size"):
-            if progress:
-                progress(i, len(items))
-            continue
-        try:
-            onedrive_download(item["id"], local)
-        except Exception as e:
-            log(f"OneDrive הורדה נכשלה {item.get('name')}: {e}")
+        modified = _iso_epoch(item.get("lastModifiedDateTime"))
+        if _mirror_unchanged(local, item.get("size"), modified):
+            skipped += 1
+        else:
+            try:
+                onedrive_download(item["id"], local)
+                downloaded += 1
+                if modified:
+                    try:
+                        os.utime(local, (modified, modified))
+                    except OSError:
+                        pass
+            except Exception as e:
+                failed += 1
+                log(f"OneDrive הורדה נכשלה {item.get('name')}: {e}")
         if progress:
             progress(i, len(items))
         if i % 100 == 0:
             log(f"OneDrive: {i}/{len(items)}")
-    log(f"OneDrive: {len(paths)} תמונות במראה המקומית")
+    log(f"OneDrive: {len(paths)} תמונות ({downloaded} הורדו חדשות/שונות, "
+        f"{skipped} ללא שינוי, {failed} נכשלו)")
+    if stats_out is not None:
+        stats_out.update({"total": len(items), "downloaded": downloaded,
+                          "skipped_unchanged": skipped, "failed": failed,
+                          "complete": not limit and failed == 0})
     return paths, id_map

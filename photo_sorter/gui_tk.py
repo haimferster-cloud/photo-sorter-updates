@@ -174,17 +174,23 @@ def run_gui(db_path: Path, trash_dir: Path):
             return None
         return tagger
 
-    def store(photos, note):
+    def store(photos, note, stats=None):
         tagger = tagger_or_warn()
+        todo = photos
+        if stats is not None:
+            changed = set(stats.get("changed_paths", []))
+            todo = [p for p in photos if p.path in changed]
         if tagger:
-            for i, p in enumerate(photos, 1):
+            for i, p in enumerate(todo, 1):
                 tagger.tag(p)
                 vec = tagger.embed(p)
                 if vec:
                     index.set_embedding(p.path, vec)
-                status.set(f"מתייג {i}/{len(photos)}")
+                status.set(f"מתייג רק חדשות/שונות {i}/{len(todo)}")
                 root.update_idletasks()
         index.upsert_many(photos)
+        if stats and stats.get("missing_paths"):
+            index.mark_missing(stats["missing_paths"])
         refresh_sources()
         show(photos, note + f" | באינדקס {index.count()}")
 
@@ -192,9 +198,15 @@ def run_gui(db_path: Path, trash_dir: Path):
         folder = filedialog.askdirectory(title="בחר תיקיית תמונות / גיבוי מסונכרן")
         if not folder:
             return
-        status.set("סורק...")
+        status.set("בודק שינויים מול הזיכרון...")
         root.update_idletasks()
-        store(scan_folder(Path(folder)), f"נסרקה {folder}")
+        stats = {}
+        photos = scan_folder(Path(folder), existing=index.existing_map(),
+                             stats_out=stats)
+        store(photos, f"{folder}: {stats['new']} חדשות, "
+                      f"{stats['changed']} שונו, "
+                      f"{stats['unchanged']} ללא שינוי, "
+                      f"{stats['missing']} נעלמו", stats=stats)
 
     def do_phone_all():
         from .sources import adb_pull_all
@@ -205,13 +217,20 @@ def run_gui(db_path: Path, trash_dir: Path):
         dest = Path.home() / ".photo_sorter" / "phone_mirror"
         status.set(f"מושך את כל התמונות מהטלפון {devices[0]} (כל /sdcard)...")
         root.update_idletasks()
+        pull_stats = {}
         paths, remote_map = adb_pull_all(
-            devices[0], dest,
-            progress=lambda i, n: (status.set(f"מושך מהטלפון {i}/{n}"),
+            devices[0], dest, stats_out=pull_stats,
+            progress=lambda i, n: (status.set(f"בודק שינויים בטלפון {i}/{n}"),
                                    root.update_idletasks()))
+        stats = {}
         photos = scan_files(paths, source=f"adb:{devices[0]}",
-                            remote_map=remote_map)
-        store(photos, f"מהטלפון: {len(photos)} תמונות מכל התיקיות")
+                            remote_map=remote_map,
+                            existing=index.existing_map(), stats_out=stats,
+                            complete=bool(pull_stats.get("complete")))
+        store(photos, f"מהטלפון: {len(photos)} תמונות · "
+                      f"{stats['new']} חדשות, {stats['changed']} שונו, "
+                      f"{stats['unchanged']} ללא שינוי, "
+                      f"{stats['missing']} נעלמו", stats=stats)
 
     def do_scan_pc():
         """Whole-PC scan dialog: drives/user folders, include/exclude."""
@@ -269,12 +288,12 @@ def run_gui(db_path: Path, trash_dir: Path):
                                   "drives": ch["drives"] or [],
                                   "user_only": ch["user_only"]})
             win.destroy()
-            status.set("סורק את כל המחשב...")
+            status.set("בודק שינויים בכל המחשב מול הזיכרון...")
             root.update_idletasks()
-            existing = {p.path: p for p in index.all()}
+            existing = index.existing_map()
             photos, stats = computer.scan_pc(
                 existing=existing,
-                progress=lambda n, p: (status.set(f"סורק מחשב: {n}"),
+                progress=lambda n, p: (status.set(f"בודק שינויים: {n}"),
                                        root.update_idletasks()), **ch)
             tagger = tagger_or_warn()
             if tagger:
@@ -288,9 +307,13 @@ def run_gui(db_path: Path, trash_dir: Path):
                     status.set(f"מתייג {i}/{len(todo)}")
                     root.update_idletasks()
             index.upsert_many(photos)
+            if stats.get("missing_paths"):
+                index.mark_missing(stats["missing_paths"])
             refresh_sources()
             show(photos, f"מהמחשב: {len(photos)} תמונות "
-                         f"({stats['new']} חדשות, {stats['reused']} ללא שינוי) "
+                         f"({stats['new']} חדשות, {stats['changed']} שונו, "
+                         f"{stats['unchanged']} ללא שינוי, "
+                         f"{stats['missing']} נעלמו) "
                          f"| באינדקס {index.count()} מכל המקורות")
 
         row = tk.Frame(win)

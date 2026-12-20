@@ -27,7 +27,8 @@ import os
 import string
 from pathlib import Path
 
-from .core import IMAGE_EXTS, VIDEO_EXTS, Photo, image_info, rule_tags, sha256_file
+from .core import (IMAGE_EXTS, VIDEO_EXTS, Photo, image_info,
+                   new_scan_stats, rule_tags, sha256_file)
 
 DEFAULT_HOME = Path.home() / ".photo_sorter"
 CONFIG_PATH = DEFAULT_HOME / "pc_scan.json"
@@ -247,71 +248,96 @@ def _dir_excluded(dirpath: Path, root: Path, excluded_norm, include_norm,
     return False
 
 
-def iter_pc_files(roots, excluded_norm=(), include_norm=(),
-                  include_videos=False, stats=None):
-    """Yield image (optionally video) file Paths across all roots."""
+def iter_pc_entries(roots, excluded_norm=(), include_norm=(),
+                    include_videos=False, stats=None):
+    """Yield (Path, stat) for image/video files across all roots.
+
+    Metadata only (os.scandir): no file is opened here, so checking
+    the whole PC for changes stays a fast name/size/mtime pass.
+    """
     exts = IMAGE_EXTS | (VIDEO_EXTS if include_videos else set())
     own_norm = [_norm(p) for p in app_own_paths()]
     seen_files = set()
+
+    def walk(folder: Path, root: Path):
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            return
+        for entry in entries:
+            sub = Path(entry.path)
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.is_symlink():
+                        if stats is not None:
+                            stats["skipped_links"] = stats.get("skipped_links", 0) + 1
+                        continue
+                    if _dir_excluded(sub, root, excluded_norm,
+                                     include_norm, own_norm):
+                        if stats is not None:
+                            stats["skipped_dirs"] = stats.get("skipped_dirs", 0) + 1
+                        continue
+                    yield from walk(sub, root)
+                elif Path(entry.name).suffix.lower() in exts:
+                    key = _norm(sub)
+                    if key in seen_files:
+                        continue
+                    seen_files.add(key)
+                    yield sub, entry.stat(follow_symlinks=False)
+            except OSError:
+                if stats is not None:
+                    stats["errors"] = stats.get("errors", 0) + 1
+                continue
+
     for root in roots:
         root = Path(root)
         if not root.exists():
             if stats is not None:
                 stats.setdefault("missing_roots", []).append(str(root))
             continue
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            here = Path(dirpath)
-            keep = []
-            for d in dirnames:
-                sub = here / d
-                try:
-                    if sub.is_symlink():
-                        if stats is not None:
-                            stats["skipped_links"] = stats.get("skipped_links", 0) + 1
-                        continue
-                except OSError:
-                    continue
-                if _dir_excluded(sub, root, excluded_norm, include_norm, own_norm):
-                    if stats is not None:
-                        stats["skipped_dirs"] = stats.get("skipped_dirs", 0) + 1
-                    continue
-                keep.append(d)
-            dirnames[:] = keep
-            for name in filenames:
-                if Path(name).suffix.lower() not in exts:
-                    continue
-                p = here / name
-                key = _norm(p)
-                if key in seen_files:
-                    continue
-                seen_files.add(key)
-                yield p
+        yield from walk(root, root)
+
+
+def iter_pc_files(roots, excluded_norm=(), include_norm=(),
+                  include_videos=False, stats=None):
+    """Yield image (optionally video) file Paths across all roots."""
+    for path, _st in iter_pc_entries(roots, excluded_norm, include_norm,
+                                     include_videos=include_videos,
+                                     stats=stats):
+        yield path
 
 
 def scan_pc(existing=None, user_only=False, drives=None, include=None,
             exclude=None, include_videos=False, progress=None,
             on_found=None, on_total=None):
-    """Scan the whole PC into Photo objects with source='pc'.
+    """Check the whole PC for changes against index memory.
 
-    existing: {path: Photo} from the index; unchanged files
-    (same size+mtime) are reused as-is (no re-hash, tags kept).
-    Returns (photos, stats) where stats has new/reused/skipped counts
-    and 'changed_paths' = paths that still need model tagging.
+    existing: {path: Photo} from Index.existing_map() (incl. missing).
+    The walk reads only name/size/mtime. Unchanged files reuse their
+    stored hash/tags untouched; only new/changed files are hashed and
+    rule-tagged, and only those land in stats['changed_paths'] for
+    model tagging. Previously indexed PC files under the scanned
+    roots that are gone are reported in stats['missing_paths'] for
+    the caller to mark missing (never deleted). Roots that do not
+    exist (unplugged drive) never cause missing marks.
+    Returns (photos, stats): new/changed/unchanged/returned/missing.
     """
+    import time as _time
     roots, excluded_norm, include_norm, info = pc_roots(
         user_only=user_only, drives=drives, include=include, exclude=exclude)
     existing = existing or {}
-    # index paths may differ in case/separators on Windows
     existing_norm = {_norm(p): photo for p, photo in existing.items()}
-    stats = {"roots": [str(r) for r in roots], "info": info,
-             "new": 0, "reused": 0, "skipped_dirs": 0, "skipped_links": 0,
-             "errors": 0, "changed_paths": []}
-    # Collect first so the UI knows the exact total (real percent +
-    # ETA) before the slow hash/tag pass starts.
+    stats = new_scan_stats()
+    stats.update({"roots": [str(r) for r in roots], "info": info,
+                  "reused": 0, "skipped_dirs": 0, "skipped_links": 0,
+                  "missing_roots": []})
+    # Metadata pass first so the UI knows the exact total (real
+    # percent + ETA) before hashing only the changed files.
     candidates = []
-    for p in iter_pc_files(roots, excluded_norm, include_norm,
-                           include_videos=include_videos, stats=stats):
-        candidates.append(p)
+    for p, st in iter_pc_entries(roots, excluded_norm, include_norm,
+                                 include_videos=include_videos,
+                                 stats=stats):
+        candidates.append((p, st))
         if on_found and len(candidates) % 200 == 0:
             on_found(len(candidates))
     if on_found:
@@ -319,40 +345,72 @@ def scan_pc(existing=None, user_only=False, drives=None, include=None,
     if on_total:
         on_total(len(candidates))
     photos = []
-    for done, p in enumerate(candidates, 1):
-        try:
-            st = p.stat()
-        except OSError:
-            stats["errors"] += 1
-            continue
+    for done, (p, st) in enumerate(candidates, 1):
+        stats["seen_paths"].append(str(p))
         old = existing_norm.get(_norm(p))
         if old is not None and old.size == st.st_size \
-                and abs(old.mtime - st.st_mtime) < 0.01 and old.sha256:
+                and abs((old.mtime or 0) - st.st_mtime) < 0.01 and old.sha256:
+            was_missing = old.missing
             old.path = str(p)            # canonical current path
             if old.source in ("folder", "pc", ""):
                 old.source = "pc"
+            old.missing = False
+            old.last_seen = _time.time()
             photos.append(old)
+            stats["returned" if was_missing else "unchanged"] += 1
             stats["reused"] += 1
         else:
             photo = Photo(path=str(p), size=st.st_size, mtime=st.st_mtime,
-                          source="pc")
+                          source="pc", last_seen=_time.time(),
+                          people=list(old.people) if old else [])
             try:
                 photo.sha256 = sha256_file(p)
             except OSError:
                 stats["errors"] += 1
+                if progress:
+                    progress(done, str(p))
                 continue
             if p.suffix.lower() in IMAGE_EXTS:
                 photo.width, photo.height, photo.ahash, photo.blur_score = \
                     image_info(p)
             photo.tags = rule_tags(photo)
-            if old is not None:          # keep user data across rescans
-                photo.caption = old.caption
-                photo.people = list(old.people)
             photos.append(photo)
-            stats["new"] += 1
+            stats["changed" if old is not None else "new"] += 1
             stats["changed_paths"].append(photo.path)
         if progress:
             progress(done, str(p))
+    # Missing: indexed PC/folder files under roots that exist, not
+    # seen now, and not inside an excluded/app-own folder.
+    seen = {_norm(p) for p in stats["seen_paths"]}
+    live_roots = [r for r in roots if Path(r).exists()]
+    own_norm = [_norm(p) for p in app_own_paths()]
+    missing = []
+    for old in existing.values():
+        if old.missing or old.source not in ("pc", "folder", ""):
+            continue
+        n = _norm(old.path)
+        if n in seen:
+            continue
+        if not any(_is_under(n, [_norm(r)]) for r in live_roots):
+            continue
+        if _is_under(n, excluded_norm) or _is_under(n, own_norm):
+            continue
+        # excluded dir names only count BELOW the scanned root
+        rel_excluded = False
+        for r in live_roots:
+            try:
+                rel = Path(old.path).relative_to(r)
+            except ValueError:
+                continue
+            if any(part.lower() in EXCLUDE_DIR_NAMES
+                   for part in rel.parts[:-1]):
+                rel_excluded = True
+        if rel_excluded:
+            continue
+        missing.append(old.path)
+    stats["missing_paths"] = sorted(set(missing))
+    stats["missing"] = len(stats["missing_paths"])
+    stats["total"] = len(stats["seen_paths"])
     return photos, stats
 
 
@@ -364,13 +422,11 @@ def count_pc_files(user_only=False, drives=None, include=None, exclude=None,
     stats = {"roots": [str(r) for r in roots], "info": info,
              "skipped_dirs": 0, "skipped_links": 0}
     count = total = 0
-    for p in iter_pc_files(roots, excluded_norm, include_norm,
-                           include_videos=include_videos, stats=stats):
+    for _p, st in iter_pc_entries(roots, excluded_norm, include_norm,
+                                  include_videos=include_videos,
+                                  stats=stats):
         count += 1
-        try:
-            total += p.stat().st_size
-        except OSError:
-            pass
+        total += st.st_size
     stats["count"] = count
     stats["bytes"] = total
     return stats

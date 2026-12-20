@@ -506,8 +506,17 @@ function renderJob(job) {
   $("#job-bar-fill").style.width =
     job.percent != null ? `${job.percent}%` : "";
   const counts = [];
-  if (job.total) counts.push(`נסרקו ${fmtNum(job.done)} מתוך ${fmtNum(job.total)} תמונות`);
-  else if (job.done) counts.push(`נסרקו ${fmtNum(job.done)} תמונות עד כה`);
+  if (job.total) counts.push(`נבדקו ${fmtNum(job.done)} מתוך ${fmtNum(job.total)} תמונות`);
+  else if (job.done) counts.push(`נבדקו ${fmtNum(job.done)} תמונות עד כה`);
+  const ch = job.changes || {};
+  if (Object.keys(ch).length) {
+    counts.push(`🆕 ${fmtNum(ch.new)} חדשות`);
+    counts.push(`✏️ ${fmtNum(ch.changed)} שונו`);
+    counts.push(`✓ ${fmtNum(ch.unchanged)} ללא שינוי`);
+    if (ch.returned) counts.push(`↩️ ${fmtNum(ch.returned)} חזרו`);
+    if (ch.missing) counts.push(`👻 ${fmtNum(ch.missing)} נעלמו (הוסתרו, לא נמחקו)`);
+    if (ch.errors) counts.push(`⚠️ ${fmtNum(ch.errors)} שגיאות`);
+  }
   if (job.found && job.found !== job.done)
     counts.push(`נמצאו ${fmtNum(job.found)}`);
   if (job.status === "done" && job.result) counts.push(job.result);

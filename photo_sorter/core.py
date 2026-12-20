@@ -39,6 +39,8 @@ class Photo:
     cloud_id: str = ""       # Drive / OneDrive file id
     caption: str = ""        # local VLM description (searchable)
     people: list = field(default_factory=list)  # names the user tagged
+    missing: bool = False    # disappeared from its source (kept in index)
+    last_seen: float = 0.0   # last scan that saw this file
 
     def tag_names(self):
         return [t["tag"] for t in self.tags]
@@ -94,79 +96,200 @@ def hamming_hex(a: str, b: str) -> int:
 
 
 # ---------------------------------------------------------------- scanning
+def _norm_path(path) -> str:
+    return os.path.normcase(os.path.abspath(str(path))).rstrip("\\/")
+
+
+def _path_is_under(path, root) -> bool:
+    p, r = _norm_path(path), _norm_path(root)
+    return p == r or p.startswith(r + os.sep) or p.startswith(r + "/")
+
+
+def new_scan_stats():
+    return {"total": 0, "new": 0, "changed": 0, "unchanged": 0,
+            "returned": 0, "missing": 0, "errors": 0,
+            "changed_paths": [], "missing_paths": [], "seen_paths": []}
+
+
+def _finish_stats(stats, existing, missing_candidates):
+    stats["missing_paths"] = sorted(set(missing_candidates))
+    stats["missing"] = len(stats["missing_paths"])
+    stats["total"] = len(stats["seen_paths"])
+    return stats
+
+
+def _scan_one(p: Path, st, source, existing_norm, stats,
+              remote_path="", cloud_id=""):
+    """Reuse index memory when size+mtime are unchanged.
+
+    Only new/changed files are hashed, measured and rule-tagged.
+    Returns Photo or None on read error.
+    """
+    stats["seen_paths"].append(str(p))
+    old = existing_norm.get(_norm_path(p))
+    if old is not None and old.sha256 and old.size == st.st_size \
+            and abs((old.mtime or 0) - st.st_mtime) < 0.01:
+        was_missing = old.missing
+        old.path = str(p)
+        old.source = source
+        old.missing = False
+        old.last_seen = time.time()
+        if remote_path:
+            old.remote_path = remote_path
+        if cloud_id:
+            old.cloud_id = cloud_id
+        stats["returned" if was_missing else "unchanged"] += 1
+        return old
+    photo = Photo(path=str(p), size=st.st_size, mtime=st.st_mtime,
+                  source=source, remote_path=remote_path or
+                  (old.remote_path if old else ""),
+                  cloud_id=cloud_id or (old.cloud_id if old else ""),
+                  people=list(old.people) if old else [],
+                  missing=False, last_seen=time.time())
+    try:
+        photo.sha256 = sha256_file(p)
+    except OSError:
+        stats["errors"] += 1
+        return None
+    if p.suffix.lower() in IMAGE_EXTS:
+        photo.width, photo.height, photo.ahash, photo.blur_score = image_info(p)
+    photo.tags = rule_tags(photo)
+    stats["changed" if old is not None else "new"] += 1
+    stats["changed_paths"].append(photo.path)
+    return photo
+
+
 def scan_folder(root: Path, source="folder", include_videos=False,
-                progress=None, on_found=None, on_total=None):
-    """Two passes: collect candidates first (on_found ticks, then
-    on_total with the exact count) so the UI can show a real percent,
-    then hash/tag each file (progress(done, path))."""
+                progress=None, on_found=None, on_total=None,
+                existing=None, stats_out=None, complete=True):
+    """Incremental folder scan with index memory.
+
+    The filesystem walk only reads names/sizes/mtimes. Files whose
+    size+mtime match the index are reused with their hash/tags and
+    are NOT hashed or tagged again. stats_out (optional dict) gets
+    new/changed/unchanged/returned/missing/errors + changed_paths.
+    Missing = previously indexed under this root, absent now; the
+    caller marks them missing in the index (never deletes files).
+    """
+    root = Path(root)
     exts = IMAGE_EXTS | (VIDEO_EXTS if include_videos else set())
     skip_names = {".photo_sorter_trash", ".photo_sorter", "appdata",
                   "node_modules", ".git", "__pycache__", ".cache",
                   "$recycle.bin", "system volume information"}
-    candidates = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        # never scan our own trash / index, app data or caches
-        dirnames[:] = [d for d in dirnames
-                       if d.lower() not in skip_names
-                       and not Path(dirpath, d).is_symlink()]
-        for name in filenames:
-            p = Path(dirpath) / name
-            if p.suffix.lower() in exts:
-                candidates.append(p)
-                if on_found and len(candidates) % 100 == 0:
-                    on_found(len(candidates))
+    candidates = []  # (path, stat) from scandir: metadata only
+
+    def walk(folder: Path):
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            return
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name.lower() not in skip_names:
+                        walk(Path(entry.path))
+                elif Path(entry.name).suffix.lower() in exts:
+                    candidates.append((Path(entry.path),
+                                       entry.stat(follow_symlinks=False)))
+                    if on_found and len(candidates) % 200 == 0:
+                        on_found(len(candidates))
+            except OSError:
+                continue
+
+    walk(root)
     if on_found:
         on_found(len(candidates))
     if on_total:
         on_total(len(candidates))
+    existing = existing or {}
+    existing_norm = {_norm_path(k): v for k, v in existing.items()}
+    stats = new_scan_stats()
     photos = []
-    for done, p in enumerate(candidates, 1):
-        try:
-            st = p.stat()
-        except OSError:
-            if progress:
-                progress(done, str(p))
-            continue
-        photo = Photo(path=str(p), size=st.st_size, mtime=st.st_mtime,
-                      source=source)
-        try:
-            photo.sha256 = sha256_file(p)
-        except OSError:
-            if progress:
-                progress(done, str(p))
-            continue
-        if p.suffix.lower() in IMAGE_EXTS:
-            photo.width, photo.height, photo.ahash, photo.blur_score = image_info(p)
-        photo.tags = rule_tags(photo)
-        photos.append(photo)
+    for done, (p, st) in enumerate(candidates, 1):
+        photo = _scan_one(p, st, source, existing_norm, stats)
+        if photo is not None:
+            photos.append(photo)
         if progress:
             progress(done, str(p))
+    missing = []
+    if complete:
+        seen = {_norm_path(p) for p in stats["seen_paths"]}
+        for old in existing.values():
+            if _norm_path(old.path) in seen or old.missing:
+                continue
+            if old.source not in (source, "folder", "pc"):
+                continue
+            if not _path_is_under(old.path, root):
+                continue
+            try:
+                rel_parts = {part.lower() for part in
+                             Path(old.path).relative_to(root).parts}
+            except ValueError:
+                rel_parts = set()
+            if rel_parts & skip_names:
+                continue
+            missing.append(old.path)
+    _finish_stats(stats, existing, missing)
+    if stats_out is not None:
+        stats_out.update(stats)
     return photos
 
 
 def scan_files(paths, source="folder", remote_map=None, cloud_map=None,
-               progress=None):
-    """Index an explicit file list (phone mirror / cloud mirror)."""
+               progress=None, existing=None, stats_out=None,
+               complete=True):
+    """Incrementally index an explicit list (phone/cloud mirror).
+
+    Unchanged local mirror files (same size+mtime as index) keep
+    hash/tags. When complete=True the list is authoritative for this
+    source: indexed entries whose remote_path/cloud_id/path is no
+    longer listed are reported missing (caller marks, never deletes).
+    Pass complete=False for partial imports (Takeout, limited cloud).
+    """
+    existing = existing or {}
+    existing_norm = {_norm_path(k): v for k, v in existing.items()}
+    stats = new_scan_stats()
     photos = []
-    for i, raw in enumerate(paths, 1):
+    usable = []
+    for raw in paths:
         p = Path(raw)
-        if not p.exists() or p.suffix.lower() not in IMAGE_EXTS:
-            continue
-        st = p.stat()
-        photo = Photo(path=str(p), size=st.st_size, mtime=st.st_mtime,
-                      source=source,
-                      remote_path=(remote_map or {}).get(str(p), ""),
-                      cloud_id=(cloud_map or {}).get(str(p), ""))
+        if p.suffix.lower() in IMAGE_EXTS:
+            usable.append(p)
+    for i, p in enumerate(usable, 1):
         try:
-            photo.sha256 = sha256_file(p)
+            st = p.stat()
         except OSError:
+            stats["errors"] += 1
+            if progress:
+                progress(i, len(usable))
             continue
-        photo.width, photo.height, photo.ahash, photo.blur_score = image_info(p)
-        # path hints should see the phone/cloud path too
-        photo.tags = rule_tags(photo)
-        photos.append(photo)
+        photo = _scan_one(
+            p, st, source, existing_norm, stats,
+            remote_path=(remote_map or {}).get(str(p), ""),
+            cloud_id=(cloud_map or {}).get(str(p), ""))
+        if photo is not None:
+            photos.append(photo)
         if progress:
-            progress(i, len(paths))
+            progress(i, len(usable))
+    missing = []
+    if complete:
+        seen_paths = {_norm_path(p) for p in stats["seen_paths"]}
+        seen_remote = set((remote_map or {}).values())
+        seen_cloud = set((cloud_map or {}).values())
+        for old in existing.values():
+            if old.source != source or old.missing:
+                continue
+            if seen_remote:
+                if old.remote_path and old.remote_path not in seen_remote:
+                    missing.append(old.path)
+            elif seen_cloud:
+                if old.cloud_id and old.cloud_id not in seen_cloud:
+                    missing.append(old.path)
+            elif _norm_path(old.path) not in seen_paths:
+                missing.append(old.path)
+    _finish_stats(stats, existing, missing)
+    if stats_out is not None:
+        stats_out.update(stats)
     return photos
 
 
@@ -359,10 +482,21 @@ class Index:
             ahash TEXT, width INTEGER, height INTEGER, blur REAL,
             tags TEXT, source TEXT)""")
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(photos)")}
-        for col, typ in (("remote_path", "TEXT"), ("cloud_id", "TEXT"),
-                         ("caption", "TEXT"), ("people", "TEXT")):
+        for col, typ, default in (("remote_path", "TEXT", "''"),
+                                  ("cloud_id", "TEXT", "''"),
+                                  ("caption", "TEXT", "''"),
+                                  ("people", "TEXT", "'[]'"),
+                                  ("missing", "INTEGER", "0"),
+                                  ("last_seen", "REAL", "0")):
             if col not in cols:
-                self.db.execute(f"ALTER TABLE photos ADD COLUMN {col} {typ} DEFAULT ''")
+                self.db.execute(
+                    f"ALTER TABLE photos ADD COLUMN {col} {typ} "
+                    f"DEFAULT {default}")
+        # normalize rows migrated by older builds ('' in numeric cols)
+        self.db.execute("UPDATE photos SET missing=0 "
+                        "WHERE missing IS NULL OR missing=''")
+        self.db.execute("UPDATE photos SET last_seen=0 "
+                        "WHERE last_seen IS NULL OR last_seen=''")
         self.db.execute("""CREATE TABLE IF NOT EXISTS embeddings(
             path TEXT PRIMARY KEY, vector TEXT)""")
         self.db.commit()
@@ -384,9 +518,14 @@ class Index:
                          p.remote_path or old[0] or "", p.cloud_id or old[1] or "",
                          p.caption or old[2] or "",
                          json.dumps(p.people, ensure_ascii=False)
-                         if p.people else (old[3] or "[]")))
+                         if p.people else (old[3] or "[]"),
+                         1 if p.missing else 0,
+                         p.last_seen or time.time()))
         self.db.executemany(
-            "INSERT OR REPLACE INTO photos VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+            "INSERT OR REPLACE INTO photos(path,size,mtime,sha256,ahash,"
+            "width,height,blur,tags,source,remote_path,cloud_id,caption,"
+            "people,missing,last_seen) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            rows)
         self.db.commit()
 
     def set_embedding(self, path, vector):
@@ -407,24 +546,50 @@ class Index:
                             (json.dumps(people, ensure_ascii=False), path))
         self.db.commit()
 
-    def all(self):
+    def all(self, include_missing=False):
+        where = "" if include_missing else "WHERE COALESCE(missing,0)=0 "
         rows = self.db.execute(
             "SELECT path,size,mtime,sha256,ahash,width,height,blur,tags,source,"
-            "remote_path,cloud_id,caption,people FROM photos "
-            "ORDER BY mtime DESC").fetchall()
+            "remote_path,cloud_id,caption,people,missing,last_seen FROM photos "
+            + where + "ORDER BY mtime DESC").fetchall()
         return [Photo(path=r[0], size=r[1], mtime=r[2], sha256=r[3], ahash=r[4],
                       width=r[5], height=r[6], blur_score=r[7],
                       tags=json.loads(r[8] or "[]"), source=r[9] or "folder",
                       remote_path=r[10] or "", cloud_id=r[11] or "",
                       caption=r[12] or "",
-                      people=json.loads(r[13] or "[]")) for r in rows]
+                      people=json.loads(r[13] or "[]"),
+                      missing=bool(r[14]), last_seen=r[15] or 0.0)
+                for r in rows]
+
+    def existing_map(self):
+        """Full index memory for incremental scans, incl. missing."""
+        return {p.path: p for p in self.all(include_missing=True)}
+
+    def mark_missing(self, paths):
+        """Files that disappeared from their source: hide from the
+        gallery but keep hash/tags/people, so if they come back the
+        next scan restores them without re-hashing/re-tagging.
+        Never deletes any file."""
+        paths = [str(p) for p in (paths or [])]
+        if paths:
+            self.db.executemany(
+                "UPDATE photos SET missing=1 WHERE path=?",
+                [(p,) for p in paths])
+            self.db.commit()
+        return len(paths)
 
     def remove(self, paths):
         self.db.executemany("DELETE FROM photos WHERE path=?", [(p,) for p in paths])
+        self.db.executemany("DELETE FROM embeddings WHERE path=?",
+                            [(p,) for p in paths])
         self.db.commit()
 
-    def count(self):
-        return self.db.execute("SELECT COUNT(*) FROM photos").fetchone()[0]
+    def count(self, include_missing=False):
+        if include_missing:
+            return self.db.execute("SELECT COUNT(*) FROM photos").fetchone()[0]
+        return self.db.execute(
+            "SELECT COUNT(*) FROM photos WHERE COALESCE(missing,0)=0"
+        ).fetchone()[0]
 
 
 # ---------------------------------------------------------------- duplicates & recommendations
