@@ -1,11 +1,15 @@
 """Cloud accounts + sources: Google, Microsoft, Dropbox, manual.
 
-2.0.0 accounts screen: prominent per-provider cards (status,
-account, read/delete permissions, connect in browser, disconnect).
-Connecting and discovery are metadata-only: no cloud photo is
-downloaded to the PC. A deep scan downloads only new/changed
-copies to the local mirror, and only after separate per-source
-approval (existing pipeline rule).
+2.1.0 regular cloud connection: OneDrive, Google Drive and
+Dropbox connect in the browser through rclone's own built-in
+OAuth client -- no Azure, no card and no manual app registration
+by the user. The consent screen honestly says "rclone"; its
+shared client can be rate-limited, and Google says the shared
+Drive client is being retired during 2026. A user's own Client
+ID remains an advanced option only. Connecting and discovery are
+metadata-only: no cloud photo is downloaded to the PC. A deep
+scan downloads only new/changed copies to the local mirror, and
+only after separate per-source approval (existing pipeline rule).
 
 Google Drive, OneDrive, Google Photos (+Takeout).
 
@@ -15,11 +19,10 @@ Honest API limits (checked Dec 2026):
   user's existing library. Existing library access = Google Takeout
   import (full copy) or the interactive Picker (user selects items).
   There is NO API delete for Google Photos.
-- Google Drive API v3: full list/download; delete = trash (or
-  permanent) with user approval. Needs OAuth client the user creates
-  once in Google Cloud Console (free), stored in cloud.json.
-- OneDrive via Microsoft Graph: full list/download; delete goes to
-  the OneDrive recycle bin. Needs an Entra app registration client_id.
+- Google Drive / OneDrive / Dropbox: regular browser OAuth via
+  rclone's built-in client, or advanced own-client OAuth. Direct
+  Microsoft Graph still needs a registered client_id -- that is
+  exactly why the regular route does not ask the user for one.
 
 Tokens are stored locally in ~/.photo_sorter/tokens.json.
 Downloads mirror into ~/.photo_sorter/cloud_mirror/<service>/ so the
@@ -27,10 +30,16 @@ same tagging/gallery/dedupe pipeline works on everything.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import platform
+import re
 import secrets
+import shutil
+import subprocess
 import time
+import zipfile
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -41,6 +50,15 @@ HOME = Path.home() / ".photo_sorter"
 CONFIG_PATH = HOME / "cloud.json"
 TOKENS_PATH = HOME / "tokens.json"
 MIRROR = HOME / "cloud_mirror"
+RCLONE_CONFIG = HOME / "rclone.conf"
+RCLONE_DIR = HOME / "rclone"
+# Regular one-click connection remotes, in our isolated config.
+RCLONE_REMOTES = {"google": "photo_gallery_google_drive",
+                  "microsoft": "photo_gallery_onedrive",
+                  "dropbox": "photo_gallery_dropbox"}
+RCLONE_TYPES = {"google": "drive", "microsoft": "onedrive",
+                "dropbox": "dropbox"}
+RCLONE_ID_PREFIX = "rclone:"
 
 GOOGLE_SCOPES = ("openid email profile "
                  "https://www.googleapis.com/auth/drive "
@@ -55,17 +73,19 @@ DROPBOX_SCOPES = ("account_info.read files.metadata.read "
 PROVIDERS = [
     {"id": "google-drive", "service": "google", "icon": "☁️",
      "name": "Google Drive",
-     "desc": "כל התמונות ב-Drive דרך ה-API הרשמי, בלי לסרוק "
-             "תיקייה מסונכרנת ובלי להוריד מהענן באיתור.",
+     "desc": "חיבור רגיל בלחיצה בדפדפן דרך rclone — בלי Google "
+             "Cloud, בלי Client ID ובלי מפתחים. מסך האישור יגיד "
+             "rclone. שים לב: Google הודיעה שהלקוח המשותף של "
+             "rclone יפרוש במהלך 2026, אז ייתכן שבהמשך יידרש "
+             "חיבור מתקדם. האיתור לא מוריד תמונות למחשב.",
      "can_read": True, "can_delete": True,
      "read_label": "קריאה: רשימת תמונות ומטא-דאטה",
      "delete_label": "מחיקה: לפח Drive, רק באישור שלך",
-     "setup_url": "https://console.cloud.google.com/apis/credentials",
+     "setup_url": "https://drive.google.com/",
      "setup_steps": [
-         "פתח Google Cloud Console וצור פרויקט (חינם).",
-         "הפעל Drive API ו-Photos Library API.",
-         "צור OAuth client מסוג Desktop app.",
-         "הדבק כאן Client ID ו-Client Secret, שמור, ולחץ חבר."],
+         "לחץ חבר חשבון בדפדפן ואשר את rclone מול Google.",
+         "זהו. בלי פרויקט, בלי Client ID ובלי כרטיס.",
+         "Client ID אישי הוא אפשרות מתקדמת בלבד, למטה."],
      "needs_secret": True},
     {"id": "google-photos", "service": "google", "icon": "🌈",
      "name": "Google Photos",
@@ -83,33 +103,32 @@ PROVIDERS = [
      "needs_secret": True, "shares_service": "google-drive"},
     {"id": "onedrive", "service": "microsoft", "icon": "☁️",
      "name": "OneDrive / Microsoft",
-     "desc": "כל התמונות ב-OneDrive דרך Microsoft Graph, בלי "
-             "לסרוק את תיקיית OneDrive במחשב ובלי להוריד באיתור.",
+     "desc": "חיבור רגיל בלחיצה בדפדפן דרך rclone — בלי Azure, "
+             "בלי כרטיס ובלי App registration. מסך האישור של "
+             "Microsoft יגיד rclone, כי זה הלקוח המובנה שלו. "
+             "האיתור לא מוריד תמונות למחשב.",
      "can_read": True, "can_delete": True,
      "read_label": "קריאה: רשימת תמונות ומטא-דאטה",
      "delete_label": "מחיקה: לסל המחזור של OneDrive, רק באישור",
-     "setup_url": "https://entra.microsoft.com/",
+     "setup_url": "https://onedrive.live.com/",
      "setup_steps": [
-         "פתח Microsoft Entra וצור App registration.",
-         "Redirect URI מסוג Web: http://127.0.0.1",
-         "הרשאות: Files.ReadWrite, User.Read, offline_access.",
-         "הדבק כאן Application (client) ID, שמור, ולחץ חבר."],
+         "לחץ חבר חשבון בדפדפן ואשר את rclone מול Microsoft.",
+         "זהו. בלי Azure, בלי כרטיס ובלי Client ID.",
+         "Client ID אישי הוא אפשרות מתקדמת בלבד, למטה."],
      "needs_secret": False},
     {"id": "dropbox", "service": "dropbox", "icon": "📦",
      "name": "Dropbox",
-     "desc": "כל התמונות ב-Dropbox דרך ה-API הרשמי, בלי לסרוק "
-             "את תיקיית Dropbox במחשב ובלי להוריד באיתור.",
+     "desc": "חיבור רגיל בלחיצה בדפדפן דרך rclone — בלי ליצור "
+             "אפליקציית Dropbox ובלי App key. מסך האישור יגיד "
+             "rclone. האיתור לא מוריד תמונות למחשב.",
      "can_read": True, "can_delete": True,
      "read_label": "קריאה: רשימת תמונות ומטא-דאטה",
      "delete_label": "מחיקה: לפח Dropbox, רק באישור שלך",
-     "setup_url": "https://www.dropbox.com/developers/apps",
+     "setup_url": "https://www.dropbox.com/home",
      "setup_steps": [
-         "פתח Dropbox App Console וצור אפליקציה (Scoped access, Full Dropbox).",
-         "הרשאות: account_info.read, files.metadata.read, "
-         "files.content.read, files.content.write.",
-         "Redirect URI: http://127.0.0.1/ (הגלריה מוסיפה פורט מקומי; "
-         "אם Dropbox דורש כתובת מדויקת, השתמש באפליקציית Desktop).",
-         "הדבק כאן App key ו-App secret, שמור, ולחץ חבר."],
+         "לחץ חבר חשבון בדפדפן ואשר את rclone מול Dropbox.",
+         "זהו. בלי App Console ובלי App key.",
+         "App key אישי הוא אפשרות מתקדמת בלבד, למטה."],
      "needs_secret": True},
     {"id": "icloud", "service": None, "icon": "🍎",
      "name": "iCloud",
@@ -144,6 +163,273 @@ PROVIDERS = [
 ]
 PROVIDER_BY_ID = {p["id"]: p for p in PROVIDERS}
 OAUTH_SERVICES = ("google", "microsoft", "dropbox")
+
+
+# ------------------------------------------------- regular rclone route
+def _rclone_candidates():
+    exe = "rclone.exe" if os.name == "nt" else "rclone"
+    out = [RCLONE_DIR / exe]
+    found = shutil.which(exe) or shutil.which("rclone")
+    if found:
+        out.append(Path(found))
+    home = Path.home()
+    out += [home / "rclone" / exe,
+            home / "AppData" / "Local" / "Microsoft" / "WinGet" /
+            "Links" / exe,
+            Path("C:/Program Files/rclone") / exe,
+            Path("C:/Program Files (x86)/rclone") / exe,
+            Path("/usr/local/bin/rclone"), Path("/usr/bin/rclone"),
+            Path("/opt/homebrew/bin/rclone")]
+    seen, unique = set(), []
+    for path in out:
+        key = str(path).lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+    return unique
+
+
+def find_rclone():
+    """Existing rclone first; never downloads. Returns path or ''."""
+    for path in _rclone_candidates():
+        try:
+            if path.is_file():
+                return str(path)
+        except OSError:
+            continue
+    return ""
+
+
+def rclone_status():
+    path = find_rclone()
+    return {"found": bool(path), "path": path,
+            "source": ("התקנת הגלריה" if path and
+                       str(RCLONE_DIR).lower() in path.lower()
+                       else "קיים במחשב" if path else "")}
+
+
+def _download_rclone(log=print):
+    """Official rclone, only called from an approved connect job."""
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+    os_name = {"windows": "windows", "linux": "linux",
+               "darwin": "osx"}.get(system)
+    arch = {"amd64": "amd64", "x86_64": "amd64", "arm64": "arm64",
+            "aarch64": "arm64"}.get(machine)
+    if not os_name or not arch:
+        raise RuntimeError(
+            "לא נמצא rclone במחשב, ואין הורדה רשמית מוכרת למערכת "
+            f"הזו ({system}/{machine}). התקן rclone מהאתר הרשמי "
+            "ולחץ חבר שוב — לא צריך Client ID.")
+    filename = f"rclone-current-{os_name}-{arch}.zip"
+    url = f"https://downloads.rclone.org/{filename}"
+    log("לא נמצא rclone במחשב — מוריד rclone רשמי (פעם אחת, "
+        "באישורך) כדי לחבר בלי Azure/מפתחים...")
+    status, raw = _http("GET", url, timeout=300)
+    # Verify against the official checksum list when available.
+    try:
+        _, sums = _http("GET", "https://downloads.rclone.org/"
+                               "SHA256SUMS", timeout=60)
+        expected = ""
+        for line in sums.decode("utf-8", "ignore").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[-1].lstrip("*") == filename:
+                expected = parts[0].lower()
+                break
+        if expected and hashlib.sha256(raw).hexdigest() != expected:
+            raise RuntimeError("הורדת rclone לא עברה בדיקת SHA256; "
+                               "לא הותקן כלום. נסה שוב.")
+    except RuntimeError:
+        raise
+    except Exception:
+        pass  # checksum list unavailable; TLS + official host remain
+    import io
+    exe_name = "rclone.exe" if os_name == "windows" else "rclone"
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        members = [n for n in z.namelist()
+                   if Path(n).name == exe_name and not n.endswith("/")]
+        if not members:
+            raise RuntimeError("חבילת rclone הרשמית לא הכילה את "
+                               "הקובץ הצפוי; לא הותקן כלום.")
+        data = z.read(members[0])
+    RCLONE_DIR.mkdir(parents=True, exist_ok=True)
+    dest = RCLONE_DIR / exe_name
+    dest.write_bytes(data)
+    try:
+        os.chmod(dest, 0o755)
+    except OSError:
+        pass
+    log(f"rclone הותקן מקומית: {dest}")
+    return str(dest)
+
+
+def ensure_rclone(log=print):
+    return find_rclone() or _download_rclone(log=log)
+
+
+def _rclone_env():
+    env = dict(os.environ)
+    env["RCLONE_CONFIG"] = str(RCLONE_CONFIG)
+    return env
+
+
+def _sanitize_rclone_line(line):
+    # Config-create can echo the remote section incl. token JSON.
+    if re.search(r"(access_token|refresh_token|client_secret|"
+                 r"^\s*token\s*=)", line, re.I):
+        return "[פרטי חיבור נשמרו מקומית]"
+    return line.rstrip()
+
+
+def _run_rclone(args, timeout=300, log=None, check=True):
+    exe = find_rclone()
+    if not exe:
+        raise RuntimeError("rclone לא מותקן עדיין. לחץ חבר חשבון "
+                           "בדפדפן — הגלריה תתקין אותו באישורך.")
+    HOME.mkdir(parents=True, exist_ok=True)
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess,
+                                          "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(
+        [exe, "--config", str(RCLONE_CONFIG), *args],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
+        errors="replace", env=_rclone_env(), **kwargs)
+    lines = []
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.communicate(timeout=10)
+        except Exception:
+            pass
+        raise RuntimeError("החיבור לא הושלם בזמן. לחץ חבר שוב "
+                           "ואשר בדפדפן שנפתח.")
+    for line in (out or "").splitlines():
+        clean = _sanitize_rclone_line(line)
+        lines.append(clean)
+        if log and clean.strip():
+            log(clean)
+    if check and proc.returncode != 0:
+        tail = "\n".join(lines[-8:])
+        raise RuntimeError("rclone לא הצליח להשלים את הפעולה. "
+                           + (tail or f"קוד {proc.returncode}"))
+    return proc.returncode, "\n".join(lines)
+
+
+def rclone_remote_exists(service):
+    remote = RCLONE_REMOTES.get(service, "")
+    if not remote or not RCLONE_CONFIG.exists():
+        return False
+    try:
+        text = RCLONE_CONFIG.read_text(encoding="utf-8",
+                                       errors="ignore")
+    except OSError:
+        return False
+    match = re.search(rf"(?ms)^\[{re.escape(remote)}\]\s*(.*?)(?=^\[|\Z)",
+                      text)
+    if not match:
+        return False
+    section = match.group(1)
+    return bool(re.search(r"(?m)^\s*type\s*=\s*" +
+                          re.escape(RCLONE_TYPES[service]) + r"\s*$",
+                          section))
+
+
+def _rclone_connect(service, log=print):
+    """Regular browser OAuth via rclone's built-in client.
+
+    No Azure/card/manual registration. On reconnect the previous
+    isolated config is restored if authorization fails."""
+    ensure_rclone(log=log)
+    HOME.mkdir(parents=True, exist_ok=True)
+    backup = (RCLONE_CONFIG.read_bytes()
+              if RCLONE_CONFIG.exists() else None)
+    remote = RCLONE_REMOTES[service]
+    options = {
+        "google": ["scope=drive", "config_shared_client_id=true",
+                   "config_is_local=true"],
+        "microsoft": ["config_is_local=true", "region=global",
+                      "access_scopes=Files.ReadWrite offline_access"],
+        "dropbox": ["config_is_local=true"],
+    }[service]
+    try:
+        if rclone_remote_exists(service):
+            _run_rclone(["config", "delete", remote], timeout=60)
+        log("נפתח דפדפן לאישור רגיל. מסך האישור יגיד rclone — "
+            "זה הלקוח המובנה שמחבר בלי Azure ובלי Client ID שלך.")
+        _run_rclone(["config", "create", remote,
+                     RCLONE_TYPES[service], *options],
+                    timeout=600, log=log)
+        if not rclone_remote_exists(service):
+            raise RuntimeError("האישור בדפדפן לא יצר חיבור. "
+                               "לחץ חבר שוב ואשר עד הסוף.")
+        # Metadata-only proof the remote answers; downloads nothing.
+        _run_rclone(["lsf", f"{remote}:", "--max-depth", "1"],
+                    timeout=120)
+    except Exception:
+        if backup is None:
+            try:
+                RCLONE_CONFIG.unlink()
+            except OSError:
+                pass
+        else:
+            RCLONE_CONFIG.write_bytes(backup)
+        raise
+    try:
+        os.chmod(RCLONE_CONFIG, 0o600)
+    except OSError:
+        pass
+    return {"name": "חיבור רגיל דרך rclone", "email": ""}
+
+
+def _rclone_list_images(service, log=print, limit=0):
+    remote = RCLONE_REMOTES[service]
+    _, out = _run_rclone(
+        ["lsjson", "-R", "--files-only", f"{remote}:"],
+        timeout=1800)
+    # rclone may print notices before the JSON array.
+    start = out.find("[")
+    if start < 0:
+        raise RuntimeError("rclone לא החזיר רשימת תמונות תקינה.")
+    entries = json.loads(out[start:])
+    from .core import IMAGE_EXTS
+    items = []
+    for entry in entries:
+        name = entry.get("Name") or Path(entry.get("Path", "")).name
+        mime = entry.get("MimeType") or ""
+        if Path(name).suffix.lower() not in IMAGE_EXTS and \
+                not mime.startswith("image/"):
+            continue
+        path = entry.get("Path") or name
+        items.append({"name": name, "path": path,
+                      "size": entry.get("Size"),
+                      "modified": entry.get("ModTime", ""),
+                      "id": RCLONE_ID_PREFIX + path})
+        if limit and len(items) >= limit:
+            break
+    log(f"{remote}: {len(items)} תמונות (מטא-דאטה בלבד)")
+    return items
+
+
+def _rclone_download(service, cloud_id, dest: Path):
+    path = cloud_id[len(RCLONE_ID_PREFIX):]
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    _run_rclone(["copyto", f"{RCLONE_REMOTES[service]}:{path}",
+                 str(dest)], timeout=1800)
+    return dest
+
+
+def _rclone_delete(service, cloud_id):
+    path = cloud_id[len(RCLONE_ID_PREFIX):]
+    _run_rclone(["deletefile", f"{RCLONE_REMOTES[service]}:{path}"],
+                timeout=300)
+    label = {"google": "Google Drive", "microsoft": "OneDrive",
+             "dropbox": "Dropbox"}[service]
+    return f"{label} {path}: הועבר לפח/סל המחזור של השירות"
+
 
 
 def load_config():
@@ -206,6 +492,11 @@ def disconnect(service):
     tokens = _tokens()
     existed = tokens.pop(service, None) is not None
     _save_tokens(tokens)
+    if rclone_remote_exists(service):
+        if find_rclone():
+            _run_rclone(["config", "delete", RCLONE_REMOTES[service]],
+                        timeout=60)
+        existed = True
     return {"service": service, "disconnected": existed}
 
 
@@ -228,10 +519,17 @@ def accounts_state(detected=None):
     for p in PROVIDERS:
         service = p["service"]
         token = tokens.get(service) if service else None
-        connected = _token_connected(token)
-        configured = bool(service and
-                          (cfg.get(service) or {}).get("client_id"))
+        legacy_connected = _token_connected(token)
+        rclone_connected = bool(service and
+                                rclone_remote_exists(service))
+        connected = legacy_connected or rclone_connected
+        advanced_configured = bool(
+            service and (cfg.get(service) or {}).get("client_id"))
+        # Regular route needs no user configuration at all.
+        configured = bool(service) or advanced_configured
         account = (token or {}).get("account") or {}
+        if rclone_connected and not account:
+            account = {"name": "חיבור רגיל דרך rclone", "email": ""}
         evidence = detected.get(p["id"], "")
         out.append({
             **{k: p[k] for k in ("id", "service", "icon", "name", "desc",
@@ -242,6 +540,11 @@ def accounts_state(detected=None):
             "shares_service": p.get("shares_service", ""),
             "connected": connected,
             "configured": configured,
+            "advanced_configured": advanced_configured,
+            "connection_method": ("rclone" if rclone_connected else
+                                  "advanced" if legacy_connected else
+                                  "regular" if service else "manual"),
+            "regular_available": bool(service),
             "has_secret": bool(service and
                                (cfg.get(service) or {}).get("client_secret")),
             "account_name": account.get("name", ""),
@@ -254,7 +557,8 @@ def accounts_state(detected=None):
             "needs_attention": bool(evidence) and not connected,
         })
     return {"providers": out,
-            "attention": [p["id"] for p in out if p["needs_attention"]]}
+            "attention": [p["id"] for p in out if p["needs_attention"]],
+            "rclone": rclone_status()}
 
 
 def _http(method, url, token="", data=None, headers=None, timeout=120):
@@ -458,12 +762,16 @@ def dropbox_auth():
     return _finish_auth("dropbox", token)
 
 
-def connect(service):
-    """Connect one OAuth service in the browser. Returns account."""
-    fn = {"google": google_auth, "microsoft": microsoft_auth,
-          "dropbox": dropbox_auth}.get(service)
-    if fn is None:
+def connect(service, mode="regular", log=print):
+    """Connect in the browser. Regular (default) uses rclone's
+    built-in client: no Azure/card/manual registration. Advanced
+    uses the user's own Client ID from cloud.json."""
+    if service not in OAUTH_SERVICES:
         raise ValueError(f"לשירות {service} אין חיבור OAuth חיצוני")
+    if mode != "advanced":
+        return _rclone_connect(service, log=log)
+    fn = {"google": google_auth, "microsoft": microsoft_auth,
+          "dropbox": dropbox_auth}[service]
     token = fn()
     return token.get("account") or {}
 
@@ -518,6 +826,10 @@ def _access_token(service):
 # ---------------------------------------------------------------- Google Drive
 def drive_list_images(log=print, limit=0):
     """All image files in Google Drive (id, name, size, md5, modified)."""
+    if rclone_remote_exists("google"):
+        return [{"id": it["id"], "name": it["name"],
+                 "size": it["size"], "modifiedTime": it["modified"]}
+                for it in _rclone_list_images("google", log, limit)]
     token = _access_token("google")
     items, page = [], ""
     while True:
@@ -536,6 +848,8 @@ def drive_list_images(log=print, limit=0):
 
 
 def drive_download(file_id, dest: Path):
+    if str(file_id).startswith(RCLONE_ID_PREFIX):
+        return _rclone_download("google", file_id, dest)
     token = _access_token("google")
     dest.parent.mkdir(parents=True, exist_ok=True)
     status, raw = _http(
@@ -549,6 +863,8 @@ def drive_delete(file_id, approved=False, permanent=False):
     """Trash (default) or permanently delete a Drive file. Approval only."""
     if not approved:
         return "לא נמחק: חסר אישור"
+    if str(file_id).startswith(RCLONE_ID_PREFIX):
+        return _rclone_delete("google", file_id)
     token = _access_token("google")
     if permanent:
         _http("DELETE", f"https://www.googleapis.com/drive/v3/files/{file_id}",
@@ -572,7 +888,8 @@ def drive_mirror(log=print, limit=0, progress=None, stats_out=None):
     downloaded = skipped = failed = 0
     for i, item in enumerate(items, 1):
         name = item.get("name") or item["id"]
-        local = base / f"{item['id'][:12]}_{name}"
+        safe = hashlib.sha256(str(item["id"]).encode()).hexdigest()[:12]
+        local = base / f"{safe}_{name}"
         id_map[str(local)] = item["id"]
         paths.append(str(local))
         modified = _iso_epoch(item.get("modifiedTime"))
@@ -665,7 +982,12 @@ def takeout_import(source: Path, log=print):
 
 # ---------------------------------------------------------------- OneDrive
 def onedrive_list_images(log=print, limit=0):
-    """Recursive image list via Graph delta/children walk."""
+    """Recursive image list via regular rclone or Graph walk."""
+    if rclone_remote_exists("microsoft"):
+        return [{"id": it["id"], "name": it["name"],
+                 "size": it["size"],
+                 "lastModifiedDateTime": it["modified"]}
+                for it in _rclone_list_images("microsoft", log, limit)]
     token = _access_token("microsoft")
     items = []
     stack = ["root"]
@@ -689,6 +1011,8 @@ def onedrive_list_images(log=print, limit=0):
 
 
 def onedrive_download(item_id, dest: Path):
+    if str(item_id).startswith(RCLONE_ID_PREFIX):
+        return _rclone_download("microsoft", item_id, dest)
     token = _access_token("microsoft")
     dest.parent.mkdir(parents=True, exist_ok=True)
     status, raw = _http(
@@ -702,6 +1026,8 @@ def onedrive_delete(item_id, approved=False):
     """Delete = OneDrive recycle bin. Approval only."""
     if not approved:
         return "לא נמחק: חסר אישור"
+    if str(item_id).startswith(RCLONE_ID_PREFIX):
+        return _rclone_delete("microsoft", item_id)
     token = _access_token("microsoft")
     _http("DELETE", f"https://graph.microsoft.com/v1.0/me/drive/items/{item_id}",
           token=token)
@@ -716,7 +1042,8 @@ def onedrive_mirror(log=print, limit=0, progress=None, stats_out=None):
     paths, id_map = [], {}
     downloaded = skipped = failed = 0
     for i, item in enumerate(items, 1):
-        local = base / f"{item['id'][:16]}_{item.get('name') or item['id']}"
+        safe = hashlib.sha256(str(item["id"]).encode()).hexdigest()[:16]
+        local = base / f"{safe}_{item.get('name') or 'photo'}"
         id_map[str(local)] = item["id"]
         paths.append(str(local))
         modified = _iso_epoch(item.get("lastModifiedDateTime"))
@@ -757,7 +1084,12 @@ def _dropbox_rpc(path, payload):
 
 
 def dropbox_list_images(log=print, limit=0):
-    """Metadata-only recursive image list via Dropbox API."""
+    """Metadata-only recursive image list via rclone or Dropbox API."""
+    if rclone_remote_exists("dropbox"):
+        return [{"id": it["id"], "name": it["name"],
+                 "path_lower": it["path"], "size": it["size"],
+                 "server_modified": it["modified"]}
+                for it in _rclone_list_images("dropbox", log, limit)]
     from .core import IMAGE_EXTS
     items, cursor = [], None
     while True:
@@ -784,6 +1116,8 @@ def dropbox_list_images(log=print, limit=0):
 
 
 def dropbox_download(file_id, dest: Path):
+    if str(file_id).startswith(RCLONE_ID_PREFIX):
+        return _rclone_download("dropbox", file_id, dest)
     token = _access_token("dropbox")
     dest.parent.mkdir(parents=True, exist_ok=True)
     status, raw = _http(
@@ -799,6 +1133,8 @@ def dropbox_delete(file_id, approved=False):
     """Delete = Dropbox trash (recoverable). Approval only."""
     if not approved:
         return "לא נמחק: חסר אישור"
+    if str(file_id).startswith(RCLONE_ID_PREFIX):
+        return _rclone_delete("dropbox", file_id)
     _dropbox_rpc("files/delete_v2", {"path": file_id})
     return f"Dropbox {file_id}: הועבר לפח Dropbox"
 

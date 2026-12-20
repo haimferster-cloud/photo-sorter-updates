@@ -1751,7 +1751,9 @@ class Gallery:
                 job.say(f"נפתח דפדפן לאישור חיבור {label}...")
                 job.set_progress(phase=f"מחכה לאישור {label} בדפדפן",
                                  done=0, total=None)
-                account = cloud.connect(service)
+                account = cloud.connect(
+                    service, mode=options.get("mode", "regular"),
+                    log=job.say)
                 who = account.get("email") or account.get("name") or ""
                 result = (f"מחובר ל-{label}" +
                           (f" ({who})" if who else "") +
@@ -1927,7 +1929,8 @@ def make_handler(gallery: Gallery):
                         return self._send(400, {
                             "error": "חסר אישור חיבור חשבון"})
                     result = gallery.cloud_connect(
-                        body.get("service", ""))
+                        body.get("service", ""),
+                        mode=body.get("mode", "regular"))
                     return self._send(
                         400 if result.get("error") else 200, result)
                 if parsed.path == "/api/cloud/disconnect":

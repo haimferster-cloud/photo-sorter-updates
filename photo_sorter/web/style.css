@@ -564,5 +564,8 @@ input[type="checkbox"]{width:19px;height:19px;accent-color:var(--accent1);flex:n
   border-radius:10px;border:1px solid var(--line);
   background:transparent;color:inherit;font:inherit}
 .cloud-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.cloud-advanced{margin-top:14px;border-top:1px dashed var(--line);
+  padding-top:10px;opacity:.92}
+.cloud-advanced summary{cursor:pointer;font-weight:700}
 .cloud-adb{line-height:1.6;border-radius:12px;padding:11px 13px;margin:12px 0;
   background:rgba(59,130,246,.12);word-break:break-all}

@@ -175,9 +175,13 @@ def main(argv=None):
     p.add_argument("--no-scan", action="store_true", help="רק משוך, בלי לתייג")
     _add_model_args(p)
 
-    p = sub.add_parser("cloud-auth", help="חבר חשבון ענן בדפדפן")
+    p = sub.add_parser(
+        "cloud-auth",
+        help="חבר חשבון ענן רגיל בדפדפן דרך rclone, בלי Client ID")
     p.add_argument("service",
                    choices=["google", "microsoft", "dropbox"])
+    p.add_argument("--advanced", action="store_true",
+                   help="חיבור עם Client ID אישי מ-cloud.json")
     sub.add_parser("cloud-accounts",
                    help="מסך חשבונות ענן: סטטוס, חשבון, הרשאות")
     p = sub.add_parser("cloud-disconnect", help="נתק חשבון ענן מקומית")
@@ -606,7 +610,9 @@ def main(argv=None):
     if args.cmd == "cloud-auth":
         from . import cloud
         try:
-            account = cloud.connect(args.service)
+            account = cloud.connect(
+                args.service,
+                mode="advanced" if args.advanced else "regular")
             who = account.get("email") or account.get("name") or ""
             nxt = {"google": "drive", "microsoft": "onedrive",
                    "dropbox": "dropbox"}[args.service]

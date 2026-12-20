@@ -531,7 +531,7 @@ $("#theme-btn").onclick = () =>
 setTheme(localStorage.getItem("photo-sorter-theme") || "dark");
 $("#menu-btn").onclick = () => $("#sidebar").classList.toggle("open");
 
-/* ------------------------------------------------- cloud accounts 2.0.0 */
+/* --------------------------------------- cloud accounts 2.1.0 regular */
 let cloudState = null;
 const CLOUD_SCAN_PROVIDER = {cloud_drive: "google-drive",
   cloud_onedrive: "onedrive", cloud_dropbox: "dropbox"};
@@ -558,6 +558,34 @@ async function openCloudAccounts(focusId = "") {
     $("#cloud-providers").textContent = e.message;
     toast(e.message, "error");
   }
+}
+async function connectCloud(prov, mode = "regular") {
+  const regular = mode !== "advanced";
+  const rclone = cloudState?.rclone || {};
+  const answer = await askConfirm({
+    title: `🔐 לחבר את ${prov.name}?`,
+    text: regular
+      ? "חיבור רגיל בלחיצה: ייפתח דפדפן לאישור מול השירות. " +
+        "מסך האישור יגיד rclone — זה הלקוח המובנה שמחבר בלי " +
+        "Azure, בלי כרטיס ובלי Client ID שלך. " +
+        (rclone.found
+          ? `rclone קיים במחשב (${rclone.path}) וישתמשו בקיים. `
+          : "אם rclone לא קיים במחשב, הגלריה תוריד אותו רשמית " +
+            "פעם אחת באישור הזה. ") +
+        "הגלריה לא מקבלת את הסיסמה שלך, והחיבור לא מוריד שום " +
+        "תמונה למחשב."
+      : "חיבור מתקדם עם ה-Client ID האישי ששמרת. ייפתח דפדפן " +
+        "לאישור מול השירות, בלי הורדת תמונות.",
+    okText: "כן, פתח דפדפן לחיבור"});
+  if (!answer) return;
+  try {
+    const r = await api("/api/cloud/connect", {method: "POST",
+      body: JSON.stringify({service: prov.service, mode,
+                            confirm: true})});
+    if (r.error) return toast(r.error, "error");
+    $("#cloud-dialog").hidden = true;
+    renderJob(r.job); pollJob(r.job.id);
+  } catch (e) { toast(e.message, "error"); }
 }
 function renderCloudAccounts(focusId = "") {
   const wrap = $("#cloud-providers");
@@ -604,11 +632,16 @@ function renderCloudAccounts(focusId = "") {
       b.className = cls; b.textContent = text; b.onclick = fn;
       actions.appendChild(b); return b;
     };
+    let advancedEl = null;
     if (prov.setup_url) {
-      addBtn("↗ פתח את דף ההגדרה הרשמי", "soft-btn",
+      addBtn("↗ פתח את הענן בדפדפן", "soft-btn",
         () => window.open(prov.setup_url, "_blank", "noopener"));
     }
-    if (prov.service && !prov.configured) {
+    if (prov.service) {
+      const advanced = document.createElement("details");
+      advanced.className = "cloud-advanced";
+      advanced.innerHTML = "<summary>מתקדם בלבד: Client ID אישי " +
+        "(לא צריך לחיבור רגיל)</summary>";
       const setup = document.createElement("div");
       setup.className = "cloud-setup";
       setup.innerHTML =
@@ -619,46 +652,41 @@ function renderCloudAccounts(focusId = "") {
           ? `<label>Client secret / App secret` +
             `<input dir="ltr" type="password" autocomplete="off" ` +
             `data-cloud-secret placeholder="••••••••"></label>` : "");
-      card.appendChild(setup);
-      addBtn("💾 שמור הגדרה במחשב", "soft-btn", async () => {
+      advanced.appendChild(setup);
+      const advActions = document.createElement("div");
+      advActions.className = "cloud-actions";
+      advanced.appendChild(advActions);
+      advancedEl = advanced;
+      const saveBtn = document.createElement("button");
+      saveBtn.className = "soft-btn";
+      saveBtn.textContent = "💾 שמור Client ID אישי במחשב";
+      advActions.appendChild(saveBtn);
+      saveBtn.onclick = async () => {
         const client = setup.querySelector("[data-cloud-client]").value.trim();
         const secret = setup.querySelector("[data-cloud-secret]")?.value || "";
-        if (!client) return toast("הדבק Client ID קודם", "error");
+        if (!client) return toast("לחיבור רגיל לא צריך Client ID. " +
+          "למתקדם הדבק Client ID קודם", "error");
         try {
           cloudState = await api("/api/cloud/config", {method: "POST",
             body: JSON.stringify({service: prov.service,
               client_id: client, client_secret: secret,
               confirm: true})});
-          toast("ההגדרה נשמרה במחשב הזה בלבד. עכשיו לחץ חבר.");
+          toast("ה-Client ID האישי נשמר במחשב הזה בלבד.");
           renderCloudAccounts(prov.id);
         } catch (e) { toast(e.message, "error"); }
-      });
+      };
+      if (prov.advanced_configured) {
+        const advBtn = document.createElement("button");
+        advBtn.className = "soft-btn";
+        advBtn.textContent = "חבר עם ה-Client ID שלי (מתקדם)";
+        advActions.appendChild(advBtn);
+        advBtn.onclick = () => connectCloud(prov, "advanced");
+      }
     }
     if (prov.service) {
-      addBtn(prov.connected ? "🔁 חבר מחדש בדפדפן" : "🔐 חבר חשבון בדפדפן",
-        "primary-btn", async () => {
-          if (!prov.configured) {
-            toast("קודם השלם את ההגדרה החד-פעמית בכרטיס הזה, " +
-                  "שמור, ואז חבר", "error");
-            card.querySelector("[data-cloud-client]")?.focus();
-            return;
-          }
-          const answer = await askConfirm({
-            title: `🔐 לחבר את ${prov.name}?`,
-            text: "ייפתח דפדפן לאישור מול השירות עצמו. הגלריה לא " +
-                  "מקבלת את הסיסמה שלך, והחיבור לא מוריד שום " +
-                  "תמונה למחשב.",
-            okText: "כן, פתח דפדפן לחיבור"});
-          if (!answer) return;
-          try {
-            const r = await api("/api/cloud/connect", {method: "POST",
-              body: JSON.stringify({service: prov.service,
-                                    confirm: true})});
-            if (r.error) return toast(r.error, "error");
-            $("#cloud-dialog").hidden = true;
-            renderJob(r.job); pollJob(r.job.id);
-          } catch (e) { toast(e.message, "error"); }
-        });
+      addBtn(prov.connected ? "🔁 חבר מחדש רגיל בדפדפן" :
+        "🔐 חבר חשבון רגיל בדפדפן — בלי Client ID",
+        "primary-btn", () => connectCloud(prov, "regular"));
       if (prov.connected) {
         addBtn("🔎 אתר תמונות בענן (בלי להוריד)", "soft-btn",
           () => startScan({ "google-drive": "cloud_drive",
@@ -693,6 +721,7 @@ function renderCloudAccounts(focusId = "") {
         () => startScan("phone"));
     }
     card.appendChild(actions);
+    if (advancedEl) card.appendChild(advancedEl);
     wrap.appendChild(card);
   }
   const adb = cloudState.adb || {};
@@ -701,6 +730,12 @@ function renderCloudAccounts(focusId = "") {
       "הגלריה משתמשת בקיים ולא מורידה platform-tools."
     : "📱 לא נמצא ADB בכל המחשב (נבדקו PATH, רישום Windows, " +
       "תיקיות SDK ותיקיות המשתמש). הורדה תוצע רק באישורך.";
+  const rc = cloudState.rclone || {};
+  $("#cloud-adb").textContent += rc.found
+    ? ` ☁️ rclone קיים במחשב: ${rc.path} (${rc.source}) — ` +
+      "חיבור ענן רגיל ישתמש בקיים ולא יוריד כלום."
+    : " ☁️ rclone עדיין לא במחשב; הוא ירד רשמית פעם אחת רק " +
+      "אם תאשר חיבור ענן רגיל.";
   if (focusId) {
     document.getElementById(`cloud-${focusId}`)?.scrollIntoView(
       {block: "center", behavior: "smooth"});

@@ -275,11 +275,13 @@ python -m photo_sorter version
   עליהן בלי `--include-software`.
 
 ### ענן (`cloud.py`) ומגבלות API מאומתות
-- **Google Drive:** מלא — רשימה, הורדה למראה, מחיקה לפח
-  Drive או לצמיתות, באישור. דורש OAuth client חד-פעמי
-  שהמשתמש יוצר (`cloud.json`, הוראות ב-README).
-- **OneDrive:** מלא דרך Microsoft Graph, מחיקה לסל מחזור,
-  באישור. גם OAuth חד-פעמי.
+- **Google Drive / OneDrive / Dropbox (2.1.0):** דרך רגילה
+  בלחיצה דרך הלקוח המובנה של rclone (בלי Azure/כרטיס/
+  רישום ידני), או מתקדמת עם OAuth client אישי
+  (`cloud.json`). Microsoft Graph הישיר עדיין דורש
+  client_id רשום — לא לדרוש אותו מהמשתמש בדרך הרגילה,
+  ולא להטמיע/לשאול Client ID של Microsoft. Google הודיעה
+  שהלקוח המשותף של rclone ל-Drive יפרוש במהלך 2026.
 - **Google Photos:** מ-31.3.2025 ה-API רואה רק תוכן
   שהאפליקציה יצרה. **אי אפשר** לרשום/לחפש/למחוק את
   הספרייה הקיימת דרך API. לספרייה מלאה: ייבוא Takeout
@@ -451,3 +453,33 @@ placeholder ב-`stat`. שום קובץ ענן לא נפתח לצורך סיוו�
   ומערכת מדולגות, שמות בלבד. `install_platform_tools`
   מריץ חיפוש מלא קודם: נמצא = מחזיר קיים, לא מוריד כלום.
   הממשק מציג נתיב+מקור של ADB קיים.
+
+## 2.1.0 — חיבור ענן רגיל דרך rclone, בלי מפתחים
+
+- `cloud.py`: `connect(service, mode="regular")` הוא ברירת
+  המחדל ל-google/microsoft/dropbox. `_rclone_connect` מריץ
+  `rclone config create` עם הלקוח המובנה של rclone
+  (OneDrive/Dropbox בלי client_id; Google עם
+  `scope=drive config_shared_client_id=true`), קונפיג מבודד
+  `~/.photo_sorter/rclone.conf`, remotes
+  `photo_gallery_*`. מסך ההסכמה אומר rclone — בכנות בממשק.
+  חיבור חוזר כושל משחזר את הקונפיג הקודם. פלט rclone
+  מסונן מטוקנים לפני לוג/ממשק.
+- `find_rclone` מחפש קיים קודם (תיקיית הגלריה, PATH,
+  WinGet, Program Files, מיקומים מוכרים) ולא מוריד.
+  `_download_rclone` רק ממשימת חיבור מאושרת, מהכתובת
+  הרשמית `downloads.rclone.org`, עם בדיקת SHA256 מול
+  `SHA256SUMS` כשזמינה, מחלץ רק את הבינארי.
+- איתור/הורדה/מחיקה עוברים דרך rclone כשה-remote קיים
+  (`lsjson -R --files-only` מטא-דאטה בלבד, `copyto`,
+  `deletefile`); מזהי עותק `rclone:<path>` מבדילים מחיבור
+  מתקדם ישן, שממשיך לעבוד. ניתוק מוחק remote מקומי בלבד.
+- UI/API: `POST /api/cloud/connect {mode}`; ברירת מחדל
+  regular בלי שום הגדרה. Client ID אישי מקופל ב-`<details>`
+  מתקדם בלבד, עם כפתור חיבור מתקדם נפרד. `accounts_state`
+  מחזיר `connection_method/advanced_configured/rclone`.
+- CLI: `cloud-auth <service>` רגיל; `--advanced` לאישי.
+- מגבלות כנות: לקוח משותף עלול להיות מוגבל קצב; Google
+  פורשת את הלקוח המשותף של Drive במהלך 2026. iCloud/
+  Samsung/Google Photos בלי OAuth חיצוני לספרייה — לא
+  להבטיח חיבור שלא קיים.
