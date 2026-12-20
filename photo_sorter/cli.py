@@ -5,8 +5,9 @@ from pathlib import Path
 
 from .core import (Index, LocalClipTagger, adb_delete, adb_devices, adb_pull,
                    delete_files, delete_recommendations, duplicate_groups,
-                   empty_windows_recycle_bin, restore_trash, scan_files,
-                   scan_folder, search, semantic_search, translate_query)
+                   empty_windows_recycle_bin, is_software_photo,
+                   restore_trash, scan_files, scan_folder, search,
+                   semantic_search, translate_query)
 from .categories import CATEGORIES
 
 DEFAULT_HOME = Path.home() / ".photo_sorter"
@@ -85,7 +86,8 @@ def _add_model_args(p):
 
 def _fmt(photo):
     tags = ", ".join(photo.tag_names()) or "-"
-    return f"{photo.path}\n    {photo.width}x{photo.height}  {photo.size//1024}KB  תגים: {tags}"
+    return (f"{photo.path}\n    [{photo.effective_source()}] "
+            f"{photo.width}x{photo.height}  {photo.size//1024}KB  תגים: {tags}")
 
 
 def main(argv=None):
@@ -146,6 +148,8 @@ def main(argv=None):
                    help="רוקן גם את פח המחזור של Windows")
 
     p = sub.add_parser("delete-recommended", help="מחק את כל ההמלצות (דורש --yes)")
+    p.add_argument("--include-software", action="store_true",
+                   help="כלול גם תמונות תוכנה/פרויקטים (ברירת מחדל: לא, מטופלות בסוף)")
     p.add_argument("--yes", action="store_true")
     p.add_argument("--permanent", action="store_true")
     p.add_argument("--screenshot-days", type=int, default=180)
@@ -393,6 +397,8 @@ def main(argv=None):
 
     if args.cmd == "delete-recommended":
         recs = delete_recommendations(index.all(), screenshot_days=args.screenshot_days)
+        if not args.include_software:
+            recs = [r for r in recs if not is_software_photo(r["photo"])]
         paths = [r["photo"].path for r in recs]
         print(f"{len(paths)} קבצים מומלצים למחיקה")
         result = delete_files(paths, Path(args.trash),
@@ -583,7 +589,7 @@ def main(argv=None):
         copies = [p for p in photos if p.sha256 in hashes] or targets
         print(f"{len(copies)} עותקים בכל המקורות:")
         for p in copies:
-            print(f"  [{p.source}] {p.path}"
+            print(f"  [{p.effective_source()}] {p.path}"
                   + (f"  טלפון:{p.remote_path}" if p.remote_path else "")
                   + (f"  ענן:{p.cloud_id}" if p.cloud_id else ""))
         if not args.yes:
@@ -594,11 +600,14 @@ def main(argv=None):
                 serial = p.source.split(":", 1)[1]
                 for line in adb_delete(serial, [p.remote_path], approved=True):
                     print(line)
-            if p.source == "google-drive" and p.cloud_id:
+            if p.effective_source() == "google-drive" and p.cloud_id:
                 print(cloud.drive_delete(p.cloud_id, approved=True,
                                          permanent=args.permanent))
-            if p.source == "onedrive" and p.cloud_id:
+            elif p.effective_source() == "onedrive" and p.cloud_id:
                 print(cloud.onedrive_delete(p.cloud_id, approved=True))
+            elif p.synced_source():
+                print(f"{p.effective_source()}: עותק בתיקייה מסונכרנת — "
+                      f"מחיקת הקובץ המקומי תתפשט לענן: {p.path}")
             if p.source == "google-photos-takeout":
                 print("Google Photos: אין מחיקת API. מחק ידנית ב-photos.google.com "
                       "(העותק המקומי יימחק כאן).")
@@ -704,7 +713,11 @@ def main(argv=None):
         if missing_n:
             print(f"נעלמו מהמקור (מוסתרות, נשמרות בזיכרון): {missing_n}")
         from collections import Counter
-        for source, n in Counter(p.source for p in photos).most_common():
+        software_n = sum(1 for p in photos if is_software_photo(p))
+        print(f"אישיות: {len(photos) - software_n} · "
+              f"תמונות תוכנה/פרויקטים: {software_n} (מוסתרות כברירת מחדל)")
+        for source, n in Counter(p.effective_source()
+                                 for p in photos).most_common():
             print(f"  מקור {source}: {n}")
         counter = Counter(t for p in photos for t in p.tag_names())
         for tag, n in counter.most_common():

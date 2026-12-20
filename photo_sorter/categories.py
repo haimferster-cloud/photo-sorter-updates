@@ -44,6 +44,10 @@ CATEGORIES = {
         "a screenshot of a chat conversation",
     ],
     "מטושטשות": [],  # detected by blur score, not CLIP
+    # Detected from path/size (SDK icons, .codex skills, project assets,
+    # dev screenshots...), not CLIP. Hidden from the personal gallery
+    # by default; handled last, never auto-deleted.
+    "תמונות תוכנה/פרויקטים": [],
     "ים/חוף": [
         "the sea and beach with waves",
     ],

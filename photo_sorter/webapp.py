@@ -33,10 +33,13 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
 from .categories import CATEGORIES
-from .core import (Index, LocalClipTagger, adb_delete, adb_devices,
-                   delete_files, delete_recommendations, duplicate_groups,
-                   restore_trash, scan_files, scan_folder, search,
-                   semantic_search, translate_query)
+from .core import (SOFTWARE_TAG, SYNCED_SOURCE_IDS,
+                   SYNCED_SOURCE_LABELS, Index, LocalClipTagger,
+                   adb_delete, adb_devices, delete_files,
+                   delete_recommendations, duplicate_groups,
+                   is_software_photo, restore_trash, scan_files,
+                   scan_folder, search, semantic_search,
+                   software_reason, translate_query)
 
 WEB_DIR = Path(__file__).parent / "web"
 PAGE_SIZE = 240
@@ -46,6 +49,9 @@ SOURCE_LABELS = {
     "folder": "📁 תיקייה",
     "google-drive": "☁️ Google Drive",
     "onedrive": "☁️ OneDrive",
+    "dropbox": "☁️ Dropbox",
+    "icloud": "☁️ iCloud",
+    "samsung": "☁️ Samsung",
     "google-photos-takeout": "🌈 Google Photos",
 }
 
@@ -192,15 +198,28 @@ class Gallery:
         return People(self.db_path)
 
     def photo_dict(self, p, people_map, dup_group=None, reason=""):
+        eff = p.effective_source()
+        synced = p.synced_source()
+        sw_reason = software_reason(p)
+        tags = [{"tag": t["tag"], "score": t.get("score", 0)}
+                for t in p.tags]
+        if sw_reason and SOFTWARE_TAG not in [t["tag"] for t in tags]:
+            tags.append({"tag": SOFTWARE_TAG, "score": 0.9})
         return {
             "path": p.path,
             "name": Path(p.path).name,
             "folder": str(Path(p.path).parent),
             "size": p.size, "mtime": p.mtime,
             "width": p.width, "height": p.height,
-            "source": p.source, "source_label": source_label(p.source),
-            "tags": [{"tag": t["tag"], "score": t.get("score", 0)}
-                     for t in p.tags],
+            "source": eff,
+            # synced-folder copy: badge says the cloud, not plain pc
+            "source_label": (SYNCED_SOURCE_LABELS.get(synced)
+                             if synced and not p.cloud_id
+                             else source_label(eff)),
+            "synced_source": synced,
+            "is_software": bool(sw_reason),
+            "software_reason": sw_reason,
+            "tags": tags,
             "people": sorted(set(list(p.people) +
                                  people_map.get(p.path, []))),
             "caption": p.caption or "",
@@ -212,25 +231,45 @@ class Gallery:
         }
 
     def state(self, q="", source="", category="", person="", view="all",
-              sort="new", offset=0, limit=PAGE_SIZE):
+              sort="new", offset=0, limit=PAGE_SIZE, show_software=False):
         index = self._index()
         people = self._people()
         photos = index.all()
         people_map = people.all_map()
 
-        sources = Counter(p.source for p in photos)
-        cat_counts = Counter(t for p in photos for t in p.tag_names())
-        groups = duplicate_groups(photos)
-        recs = delete_recommendations(photos)
+        # Software/project images (SDK icons, .codex skills, site
+        # assets, dev screenshots) are a separate bucket: hidden
+        # from the personal gallery by default, shown only via the
+        # toggle, its category, or an explicit search. Personal first.
+        software = [p for p in photos if is_software_photo(p)]
+        personal = [p for p in photos if not is_software_photo(p)]
+        explicit_software = (
+            show_software or view == "software"
+            or category == SOFTWARE_TAG
+            or any(w in (q or "") for w in
+                   ("תוכנה", "פרויקט", "software", "project")))
+        universe = photos if explicit_software else personal
+
+        sources = Counter(p.effective_source() for p in universe)
+        cat_counts = Counter(t for p in personal for t in p.tag_names())
+        cat_counts[SOFTWARE_TAG] = len(software)
+        groups = duplicate_groups(universe)
+        recs = delete_recommendations(universe)
         dup_paths = {p.path for g in groups for p in g}
 
         # ---- filter pipeline
-        result = photos
+        result = universe
         reason_map, group_map = {}, {}
-        if view == "duplicates":
+        if view == "software":
+            result = list(software)
+            for p in result:
+                reason_map[p.path] = ("לטיפול בסוף · "
+                                      + software_reason(p))
+        elif view == "duplicates":
             result = []
             for gi, group in enumerate(groups, 1):
-                keep = max(group, key=lambda p: (p.width * p.height, p.size))
+                keep = max(group, key=lambda p: (
+                    not is_software_photo(p), p.width * p.height, p.size))
                 for p in group:
                     group_map[p.path] = gi
                     reason_map[p.path] = ("העותק המומלץ לשמירה"
@@ -243,7 +282,8 @@ class Gallery:
                 reason_map[rec["photo"].path] = rec["reason"]
                 result.append(rec["photo"])
         if source:
-            result = [p for p in result if p.source == source]
+            result = [p for p in result
+                      if p.effective_source() == source]
         if category:
             result = [p for p in result if category in p.tag_names()]
         if person:
@@ -253,16 +293,20 @@ class Gallery:
         if q:
             result = search(result, q, people_map=people_map)
 
+        # personal first, software last, inside the chosen sort
         if sort == "old":
-            result.sort(key=lambda p: p.mtime)
+            result.sort(key=lambda p: (is_software_photo(p), p.mtime))
         elif sort == "big":
-            result.sort(key=lambda p: -p.size)
+            result.sort(key=lambda p: (is_software_photo(p), -p.size))
         elif sort == "name":
-            result.sort(key=lambda p: Path(p.path).name.lower())
+            result.sort(key=lambda p: (is_software_photo(p),
+                                       Path(p.path).name.lower()))
         elif view == "duplicates":
             result.sort(key=lambda p: (group_map.get(p.path, 0), -p.size))
+        elif view == "recommend":
+            pass  # delete_recommendations already puts software last
         else:
-            result.sort(key=lambda p: -p.mtime)
+            result.sort(key=lambda p: (is_software_photo(p), -p.mtime))
 
         total = len(result)
         page = result[offset:offset + limit]
@@ -271,6 +315,7 @@ class Gallery:
             "total": total,
             "offset": offset,
             "has_more": offset + limit < total,
+            "show_software": bool(explicit_software),
             "photos": [self.photo_dict(p, people_map,
                                        dup_group=group_map.get(p.path),
                                        reason=reason_map.get(p.path, ""))
@@ -281,8 +326,10 @@ class Gallery:
                            for c in CATEGORIES],
             "people": people.list_people(),
             "stats": {
-                "photos": len(photos),
-                "bytes": sum(p.size for p in photos),
+                "photos": len(personal),
+                "personal": len(personal),
+                "software": len(software),
+                "bytes": sum(p.size for p in universe),
                 "dup_groups": len(groups),
                 "dup_copies": len(dup_paths),
                 "recommend": len(recs),
@@ -368,15 +415,23 @@ class Gallery:
         if everywhere:
             from . import cloud
             for p in copies:
+                eff = p.effective_source()
                 if p.source.startswith("adb:") and p.remote_path:
                     serial = p.source.split(":", 1)[1]
                     log += adb_delete(serial, [p.remote_path], approved=True)
-                if p.source == "google-drive" and p.cloud_id:
+                if eff == "google-drive" and p.cloud_id:
                     log.append(cloud.drive_delete(
                         p.cloud_id, approved=True, permanent=permanent))
-                if p.source == "onedrive" and p.cloud_id:
+                elif eff == "onedrive" and p.cloud_id:
                     log.append(cloud.onedrive_delete(p.cloud_id,
                                                      approved=True))
+                elif p.synced_source():
+                    # Synced-folder copy: removing the local file
+                    # (below, to trash/permanent) makes the sync
+                    # client delete the online copy too.
+                    log.append(
+                        f"{source_label(eff)}: העותק המסונכרן יימחק "
+                        f"עם הקובץ המקומי ויתפשט לענן: {p.path}")
                 if p.source == "google-photos-takeout":
                     log.append("Google Photos: אין מחיקת API — מחק ידנית "
                                "ב-photos.google.com")
@@ -772,6 +827,8 @@ def make_handler(gallery: Gallery):
                         category=params.get("category", [""])[0],
                         person=params.get("person", [""])[0],
                         view=params.get("view", ["all"])[0],
+                        show_software=params.get(
+                            "show_software", ["0"])[0] in ("1", "true"),
                         sort=params.get("sort", ["new"])[0],
                         offset=int(params.get("offset", ["0"])[0] or 0),
                         limit=min(600, int(params.get("limit",

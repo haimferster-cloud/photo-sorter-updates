@@ -8,6 +8,7 @@ const $$ = (s) => [...document.querySelectorAll(s)];
 const state = {
   view: "all", source: "", category: "", person: "", q: "",
   sort: "new", offset: 0, total: 0, hasMore: false,
+  showSoftware: localStorage.getItem("photo-sorter-show-software") === "1",
   photos: [], selected: new Set(), lbIndex: -1, loading: false,
 };
 
@@ -58,6 +59,7 @@ async function load(reset = true) {
   const params = new URLSearchParams({
     q: state.q, source: state.source, category: state.category,
     person: state.person, view: state.view, sort: state.sort,
+    show_software: state.showSoftware ? "1" : "0",
     offset: state.offset, limit: 240,
   });
   try {
@@ -84,9 +86,13 @@ function renderSidebar(data) {
   $("#count-all").textContent = data.stats.photos.toLocaleString("he-IL");
   $("#count-dup").textContent = data.stats.dup_groups.toLocaleString("he-IL");
   $("#count-rec").textContent = data.stats.recommend.toLocaleString("he-IL");
+  $("#count-software").textContent =
+    (data.stats.software || 0).toLocaleString("he-IL");
+  $("#show-software").checked = state.showSoftware;
   $("#stats-line").innerHTML =
-    `${data.stats.photos.toLocaleString("he-IL")} תמונות · ` +
-    `${fmtBytes(data.stats.bytes)}<br>${data.stats.sources} מקורות · ` +
+    `${data.stats.photos.toLocaleString("he-IL")} תמונות אישיות · ` +
+    `${(data.stats.software || 0).toLocaleString("he-IL")} תוכנה/פרויקטים (מוסתרות)<br>` +
+    `${fmtBytes(data.stats.bytes)} · ${data.stats.sources} מקורות · ` +
     `${data.stats.dup_copies.toLocaleString("he-IL")} עותקים כפולים`;
 
   const sources = $("#sources-list");
@@ -141,6 +147,8 @@ function renderResultLine(data) {
   const bits = [];
   if (state.view === "duplicates")
     bits.push(`👯 <b>${data.stats.dup_groups}</b> קבוצות כפילויות`);
+  else if (state.view === "software")
+    bits.push(`🛠️ <b>${state.total.toLocaleString("he-IL")}</b> תמונות תוכנה/פרויקטים — לטיפול בסוף, שום דבר לא נמחק בלי אישור שלך`);
   else if (state.view === "recommend")
     bits.push(`🧹 <b>${data.stats.recommend}</b> המלצות מחיקה — שום דבר לא נמחק בלי אישור שלך`);
   else bits.push(`מציג <b>${state.total.toLocaleString("he-IL")}</b> תמונות`);
@@ -167,7 +175,8 @@ function cardEl(photo, index) {
     <div class="thumb-wrap">
       <img class="thumb" loading="lazy" src="${photo.thumb}" alt="${esc(photo.name)}">
       <span class="check">✓</span>
-      <span class="source-badge">${esc(photo.source_label)}</span>
+      <span class="source-badge${photo.synced_source ? " cloud" : ""}" title="${photo.synced_source ? "עותק בתיקייה מסונכרנת — גיבוי אונליין" : ""}">${esc(photo.source_label)}</span>
+      ${photo.is_software ? `<span class="software-badge" title="${esc(photo.software_reason || "")}">🛠️ תוכנה/פרויקט</span>` : ""}
       ${photo.dup_group ? `<span class="dup-badge">קבוצה ${photo.dup_group}</span>` : ""}
     </div>
     <div class="card-body">
@@ -313,7 +322,9 @@ function openLightbox(index) {
   $("#lb-caption").textContent =
     `${index + 1} מתוך ${state.photos.length} מוצגות`;
   $("#lb-meta").innerHTML =
-    `${esc(photo.source_label)}<br>📅 ${fmtDate(photo.mtime)}<br>` +
+    `${esc(photo.source_label)}${photo.synced_source ? " · גיבוי אונליין מסונכרן" : ""}<br>` +
+    (photo.is_software ? `🛠️ תמונת תוכנה/פרויקט — ${esc(photo.software_reason || "")} · לטיפול בסוף<br>` : "") +
+    `📅 ${fmtDate(photo.mtime)}<br>` +
     `📐 ${photo.width || "?"}×${photo.height || "?"} · ${fmtBytes(photo.size)}` +
     (photo.remote_path ? `<br>📱 ${esc(photo.remote_path)}` : "");
   $("#lb-tags").innerHTML = [
@@ -406,6 +417,12 @@ $("#search-clear").onclick = () => {
   load();
 };
 $("#sort").onchange = (e) => { state.sort = e.target.value; load(); };
+$("#show-software").onchange = (e) => {
+  state.showSoftware = e.target.checked;
+  localStorage.setItem("photo-sorter-show-software",
+                       state.showSoftware ? "1" : "0");
+  load();
+};
 $("#empty-clear").onclick = () => {
   state.q = state.source = state.category = state.person = "";
   $("#search").value = "";

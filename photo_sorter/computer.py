@@ -27,8 +27,9 @@ import os
 import string
 from pathlib import Path
 
-from .core import (IMAGE_EXTS, VIDEO_EXTS, Photo, image_info,
-                   new_scan_stats, rule_tags, sha256_file)
+from .core import (IMAGE_EXTS, SYNCED_SOURCE_IDS, VIDEO_EXTS, Photo,
+                   image_info, new_scan_stats, rule_tags, sha256_file,
+                   synced_source_for_path)
 
 DEFAULT_HOME = Path.home() / ".photo_sorter"
 CONFIG_PATH = DEFAULT_HOME / "pc_scan.json"
@@ -353,8 +354,10 @@ def scan_pc(existing=None, user_only=False, drives=None, include=None,
                 and abs((old.mtime or 0) - st.st_mtime) < 0.01 and old.sha256:
             was_missing = old.missing
             old.path = str(p)            # canonical current path
-            if old.source in ("folder", "pc", ""):
-                old.source = "pc"
+            if old.source in ("folder", "pc", "") \
+                    or old.source in SYNCED_SOURCE_IDS:
+                # synced folder = online backup copy, label its cloud
+                old.source = synced_source_for_path(p) or "pc"
             old.missing = False
             old.last_seen = _time.time()
             photos.append(old)
@@ -362,7 +365,8 @@ def scan_pc(existing=None, user_only=False, drives=None, include=None,
             stats["reused"] += 1
         else:
             photo = Photo(path=str(p), size=st.st_size, mtime=st.st_mtime,
-                          source="pc", last_seen=_time.time(),
+                          source=synced_source_for_path(p) or "pc",
+                          last_seen=_time.time(),
                           people=list(old.people) if old else [])
             try:
                 photo.sha256 = sha256_file(p)
@@ -393,7 +397,9 @@ def scan_pc(existing=None, user_only=False, drives=None, include=None,
     own_norm = [_norm(p) for p in app_own_paths()]
     missing = []
     for old in existing.values():
-        if old.missing or old.source not in ("pc", "folder", ""):
+        if old.missing or (old.source not in ("pc", "folder", "")
+                           and old.effective_source()
+                           not in SYNCED_SOURCE_IDS):
             continue
         n = _norm(old.path)
         if n in seen:

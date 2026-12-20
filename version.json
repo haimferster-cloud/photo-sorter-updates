@@ -1,5 +1,5 @@
 {
-  "version": "1.3.1",
+  "version": "1.4.0",
   "zip_url": "https://github.com/haimferster-cloud/photo-sorter-updates/archive/refs/heads/main.zip",
-  "changelog": "תיעוד מפתחים מלא (DEVELOPER-HE.md + AGENTS.md), תיקון בדיקת עדכונים (מטמון/כתובת ישנה שמורה/שגיאה ברורה), ותמונות מופיעות בהדרגה בזמן סריקה."
+  "changelog": "תיקיות מסונכרנות (OneDrive/Drive/Dropbox/iCloud/Samsung) מסומנות כמקור ענן עם תג על הכרטיס, ותמונות תוכנה/פרויקטים מופרדות לקטגוריה משלהן ומוסתרות מהגלריה האישית כברירת מחדל (מתג הצגה). אישיות קודם, תוכנה מטופלת בסוף, שום דבר לא נמחק בלי אישור."
 }

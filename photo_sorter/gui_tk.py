@@ -17,8 +17,8 @@ def run_gui(db_path: Path, trash_dir: Path):
 
     from .categories import CATEGORIES
     from .core import (Index, LocalClipTagger, adb_devices, delete_files,
-                       delete_recommendations, duplicate_groups, scan_files,
-                       scan_folder, search)
+                       delete_recommendations, duplicate_groups,
+                       is_software_photo, scan_files, scan_folder, search)
     from .people import People
 
     try:
@@ -37,6 +37,7 @@ def run_gui(db_path: Path, trash_dir: Path):
     query = tk.StringVar()
     source_filter = tk.StringVar(value="כל המקורות")
     use_clip = tk.BooleanVar(value=False)
+    show_software = tk.BooleanVar(value=False)  # personal gallery first
     current = []          # Photo objects currently shown
     selected = set()      # paths
     thumb_refs = []       # keep PhotoImage alive
@@ -59,6 +60,9 @@ def run_gui(db_path: Path, trash_dir: Path):
                                values=["כל המקורות"])
     sources_box.pack(side="right", padx=6)
     sources_box.bind("<<ComboboxSelected>>", lambda e: do_search())
+    tk.Checkbutton(search_row, text="הצג תמונות תוכנה/פרויקטים",
+                   variable=show_software,
+                   command=lambda: do_search()).pack(side="right", padx=6)
 
     # ---- thumbnail grid (scrollable canvas)
     wrap = tk.Frame(root)
@@ -152,13 +156,18 @@ def run_gui(db_path: Path, trash_dir: Path):
             messagebox.showerror("פתיחה", str(e))
 
     def refresh_sources():
-        sources = sorted({p.source for p in index.all()})
+        sources = sorted({p.effective_source() for p in index.all()})
         sources_box["values"] = ["כל המקורות"] + sources
 
     def do_search():
         photos = index.all()
+        explicit = show_software.get() or any(
+            w in query.get() for w in ("תוכנה", "פרויקט", "software"))
+        if not explicit:
+            photos = [p for p in photos if not is_software_photo(p)]
         if source_filter.get() != "כל המקורות":
-            photos = [p for p in photos if p.source == source_filter.get()]
+            photos = [p for p in photos
+                      if p.effective_source() == source_filter.get()]
         results = search(photos, query.get(), people_map=people.all_map())
         show(results, f"חיפוש '{query.get()}': {len(results)} תוצאות")
 

@@ -462,3 +462,22 @@ input[type="checkbox"]{width:19px;height:19px;accent-color:var(--accent1);flex:n
   #lb-next{inset-inline-end:22px}
   #sort{display:none}
 }
+
+/* synced-cloud + software/project badges, software toggle */
+.card .source-badge.cloud{
+  background:linear-gradient(135deg,#0ea5e9,#2563eb);
+  box-shadow:0 4px 12px rgba(37,99,235,.45);
+}
+.card .software-badge{
+  position:absolute;top:10px;inset-inline-start:10px;
+  padding:4px 11px;border-radius:999px;font-size:12px;font-weight:800;color:#fff;
+  background:linear-gradient(135deg,#64748b,#334155);
+  box-shadow:0 4px 12px rgba(51,65,85,.45);
+}
+.software-toggle{
+  display:flex;align-items:center;gap:8px;margin:10px 2px 2px;
+  padding:9px 11px;border-radius:12px;background:var(--chip);
+  border:1px solid var(--line);font-size:13.5px;font-weight:650;
+  cursor:pointer;line-height:1.4;
+}
+.software-toggle:hover{background:var(--chip-hover)}

@@ -22,6 +22,109 @@ from .categories import CATEGORIES, PATH_HINTS
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".heic", ".heif", ".tif", ".tiff"}
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm"}
 
+SOFTWARE_TAG = "תמונות תוכנה/פרויקטים"
+# Local folders that are really an online backup/sync copy. A photo
+# under one of these is labelled with the cloud source (not plain
+# "pc"), and deleting the local file lets the sync client propagate
+# the deletion online instead of the photo "coming back".
+SYNCED_SOURCE_IDS = ("onedrive", "google-drive", "dropbox",
+                     "icloud", "samsung")
+SYNCED_SOURCE_LABELS = {
+    "onedrive": "☁️ OneDrive (מסונכרן)",
+    "google-drive": "☁️ Google Drive (מסונכרן)",
+    "dropbox": "☁️ Dropbox (מסונכרן)",
+    "icloud": "☁️ iCloud (מסונכרן)",
+    "samsung": "☁️ Samsung (מסונכרן)",
+}
+
+
+def _path_parts(path) -> list:
+    """Lowercased path segments, Windows or POSIX separators."""
+    return [p for p in str(path).replace("\\", "/").lower().split("/")
+            if p]
+
+
+def synced_source_for_path(path) -> str:
+    """Cloud source id when a local path lives in a synced folder.
+
+    OneDrive / Google Drive / Dropbox / iCloud / Samsung, by folder
+    name anywhere in the path (e.g. C:\\Users\\User\\OneDrive\\Pictures).
+    Returns "" for a plain local path.
+    """
+    for part in _path_parts(path):
+        if part == "onedrive" or part.startswith(("onedrive - ",
+                                                  "onedrive_")) \
+                or part in ("onedriveconsumer", "onedrivecommercial"):
+            return "onedrive"
+        if part in ("google drive", "my drive", "הכונן שלי",
+                    "googledrive", "drivefs"):
+            return "google-drive"
+        if part == "dropbox" or part.startswith("dropbox ("):
+            return "dropbox"
+        if part in ("iclouddrive", "icloud drive", "icloud photos",
+                    "icloud"):
+            return "icloud"
+        if part in ("samsung cloud", "samsung gallery", "samsung"):
+            return "samsung"
+    return ""
+
+
+# Path segments that mark software/project images (SDK icons, skills,
+# website/app assets, dev screenshots). These flood a personal
+# gallery, so they are a separate category, hidden by default and
+# handled last. Detection is by path/size only - no model, no delete.
+_SOFTWARE_SEGMENTS = {
+    ".codex", ".cursor", ".vscode", ".idea", "node_modules", "sdk",
+    "sdks", "android-sdk", "site-packages", "dist-packages", ".venv",
+    "venv", "bower_components", "assets", "drawable", "mipmap",
+    "favicon", "favicons", "sprites", "sprite",
+}
+_SOFTWARE_SEGMENT_PREFIXES = ("drawable-", "mipmap-", "sdk-")
+_PROJECT_SEGMENTS = {
+    "projects", "project", "repos", "repo", "repositories", "github",
+    "website", "websites", "webapp", "webapps", "src", "sourcecode",
+    "dev", "development", "code",
+}
+_SCREENSHOT_WORDS = ("screenshot", "screen shot", "screen_", "capture",
+                     "צילום מסך")
+_ICON_WORDS = ("icon", "favicon", "logo", "ic_", "sprite",
+               "placeholder")
+
+
+def software_reason(photo) -> str:
+    """Why this looks like a software/project image, or "" if personal.
+
+    Strong path markers (sdk/drawable/.codex/node_modules/assets...)
+    always count. Project folders and dev screenshots count together.
+    A tiny icon/logo-sized file counts by size+name. A normal camera
+    photo (DCIM/Camera Roll/Pictures) with no marker stays personal.
+    """
+    parts = _path_parts(photo.path)
+    if not parts:
+        return ""
+    name = parts[-1]
+    folders = parts[:-1]
+    for part in folders:
+        if part in _SOFTWARE_SEGMENTS or \
+                part.startswith(_SOFTWARE_SEGMENT_PREFIXES):
+            return f"תיקיית תוכנה/פרויקט ({part})"
+    if any(part in _PROJECT_SEGMENTS for part in folders):
+        if any(w in name or w in part
+               for w in _SCREENSHOT_WORDS for part in folders + [name]):
+            return "צילום מסך של פיתוח/פרויקט"
+        return "בתוך תיקיית פרויקט/קוד"
+    if any(w in name for w in _ICON_WORDS) and photo.width \
+            and max(photo.width, photo.height) <= 512:
+        return "אייקון/לוגו קטן"
+    if photo.width and photo.height \
+            and max(photo.width, photo.height) <= 128:
+        return "תמונה זעירה (אייקון)"
+    return ""
+
+
+def is_software_photo(photo) -> bool:
+    return bool(software_reason(photo))
+
 
 @dataclass
 class Photo:
@@ -43,7 +146,28 @@ class Photo:
     last_seen: float = 0.0   # last scan that saw this file
 
     def tag_names(self):
-        return [t["tag"] for t in self.tags]
+        names = [t["tag"] for t in self.tags]
+        # Derived from path/size, so an existing index classifies
+        # correctly with no rescan and no schema change.
+        if SOFTWARE_TAG not in names and is_software_photo(self):
+            names.append(SOFTWARE_TAG)
+        return names
+
+    def synced_source(self) -> str:
+        """Cloud id if this local file is in a synced folder."""
+        if self.source in ("pc", "folder", "") or \
+                self.source in SYNCED_SOURCE_IDS:
+            return synced_source_for_path(self.path)
+        return ""
+
+    def effective_source(self) -> str:
+        """Source for display/filter/delete: a synced-folder copy is
+        its cloud (OneDrive/...), not plain pc, even in an old index
+        that stored it as pc/folder."""
+        return self.synced_source() or self.source or "folder"
+
+    def is_software(self) -> bool:
+        return is_software_photo(self)
 
 
 # ---------------------------------------------------------------- hashing
@@ -126,6 +250,10 @@ def _scan_one(p: Path, st, source, existing_norm, stats,
     Returns Photo or None on read error.
     """
     stats["seen_paths"].append(str(p))
+    # A synced folder (OneDrive/Drive/...) is an online backup copy:
+    # store the cloud source, not plain pc/folder.
+    if source in ("pc", "folder", ""):
+        source = synced_source_for_path(p) or source
     old = existing_norm.get(_norm_path(p))
     if old is not None and old.sha256 and old.size == st.st_size \
             and abs((old.mtime or 0) - st.st_mtime) < 0.01:
@@ -223,7 +351,8 @@ def scan_folder(root: Path, source="folder", include_videos=False,
         for old in existing.values():
             if _norm_path(old.path) in seen or old.missing:
                 continue
-            if old.source not in (source, "folder", "pc"):
+            if old.source not in (source, "folder", "pc") \
+                    and old.effective_source() not in SYNCED_SOURCE_IDS:
                 continue
             if not _path_is_under(old.path, root):
                 continue
@@ -318,6 +447,10 @@ def rule_tags(photo: Photo):
     if photo.path.lower().endswith(".png") and photo.width in (720, 1080, 1170, 1242, 1440):
         if "צילומי מסך" not in [t["tag"] for t in tags]:
             tags.append({"tag": "צילומי מסך", "score": 0.5, "source": "size"})
+    reason = software_reason(photo)
+    if reason:
+        tags.append({"tag": SOFTWARE_TAG, "score": 0.9,
+                     "source": "path", "reason": reason})
     return tags
 
 
@@ -640,8 +773,10 @@ def delete_recommendations(photos, screenshot_days=180, now=None):
     recs = []
     seen = set()
     for group in duplicate_groups(photos):
-        # keep the largest / highest-resolution copy
-        keep = max(group, key=lambda p: (p.width * p.height, p.size))
+        # keep a personal copy over a software/project copy, then
+        # the largest / highest-resolution one
+        keep = max(group, key=lambda p: (not is_software_photo(p),
+                                         p.width * p.height, p.size))
         for p in group:
             if p.path != keep.path and p.path not in seen:
                 recs.append({"photo": p, "reason": f"כפולה של {keep.path}", "keep": keep.path})
@@ -660,6 +795,9 @@ def delete_recommendations(photos, screenshot_days=180, now=None):
         elif p.size == 0:
             recs.append({"photo": p, "reason": "קובץ ריק / פגום", "keep": ""})
             seen.add(p.path)
+    # Personal photos first; software/project images are handled
+    # last and are never recommended just for being software.
+    recs.sort(key=lambda r: is_software_photo(r["photo"]))
     return recs
 
 
@@ -676,6 +814,8 @@ HE_SYNONYMS = {
     "הרים": "mountains", "עיר": "city", "לילה": "night", "שקיעה": "sunset",
     "רכב": "car", "אופנוע": "motorcycle", "ספר": "book",
     "צנוע": "modest clothing", "לא צנוע": "swimwear revealing",
+    "תוכנה": SOFTWARE_TAG, "פרויקטים": SOFTWARE_TAG,
+    "פרויקט": SOFTWARE_TAG, "software": SOFTWARE_TAG,
 }
 
 
@@ -725,6 +865,11 @@ def search(photos, query, people_map=None, _free=False):
             if part in ("אני", "שלי", "me", "my"):
                 continue
             english = HE_SYNONYMS.get(part, part).lower()
+            if HE_SYNONYMS.get(part) == SOFTWARE_TAG:
+                if SOFTWARE_TAG not in names:
+                    ok = False
+                    break
+                continue
             if not (part in names or part in people or part.lower() in hay_low
                     or any(w in hay_low for w in english.split())):
                 ok = False
